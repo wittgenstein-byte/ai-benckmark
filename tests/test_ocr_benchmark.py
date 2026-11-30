@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.request
 from dataclasses import fields
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
 from ocr_benchmark.dataset import (
@@ -412,6 +413,14 @@ class TestSecurityHardening(unittest.TestCase):
                 req = urllib.request.Request(f"{base}/api/status", headers={"X-UI-Token": "secret-test-token"})
                 ok_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
                 self.assertIn("models", ok_data)
+                with (
+                    patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": True, "detail": "CUDA OK"}),
+                    patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
+                ):
+                    pf_req = urllib.request.Request(f"{base}/api/preflight", headers={"X-UI-Token": "secret-test-token"})
+                    pf_data = json.loads(urllib.request.urlopen(pf_req).read().decode("utf-8"))
+                    self.assertIn("models", pf_data)
+                    self.assertIn("vllm_docker", pf_data)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -460,6 +469,67 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertIn("broken-model", summary["failed_models"])
             self.assertEqual(summary["models_completed"], 1)
             self.assertEqual(summary["results"][0]["model"]["name"], "tesseract5-tha")
+
+    def test_preflight_and_memory_guard_fallback(self) -> None:
+        from ocr_benchmark.lifecycle import pull_model_weights
+        from ocr_benchmark.preflight import run_preflight_checks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bench_cfg = OCRBenchmarkConfig(
+                data_dir=str(tmp_path / "data"),
+                output_dir=str(tmp_path / "out"),
+            )
+            spec = OCRModelSpec(
+                name="qwen36-35b-a3b-vlm",
+                display_name="Qwen3.6 BF16",
+                engine_type="vllm_vision",
+                hf_repo_id="Qwen/Qwen3.6-35B-A3B",
+                container_group="vllm-spark",
+                vllm_serve_args=["--served-model-name", "qwen36", "--dtype", "bfloat16"],
+                engine_options={
+                    "min_free_mem_gb_for_bf16": 76,
+                    "fallback_hf_repo_id": "Qwen/Qwen3.6-35B-A3B-FP8",
+                },
+            )
+
+            with (
+                patch("ocr_benchmark.preflight._read_linux_available_memory_gb", return_value=62.0),
+                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": True, "detail": "vLLM 0.9 CUDA OK (gpus=1)"}),
+                patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")) as mock_hf,
+            ):
+                report = run_preflight_checks(bench_cfg, [spec], use_docker=True)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["models"][0]["hf_repo_id"], "Qwen/Qwen3.6-35B-A3B-FP8")
+                self.assertTrue(report["models"][0]["using_fallback_quant"])
+                mock_hf.assert_called_once_with("Qwen/Qwen3.6-35B-A3B-FP8", hf_token=None)
+
+            with (
+                patch("ocr_benchmark.preflight._read_linux_available_memory_gb", return_value=90.0),
+                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": False, "detail": "CUDA is NOT available"}),
+                patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
+            ):
+                bad_report = run_preflight_checks(bench_cfg, [spec], use_docker=True)
+                self.assertFalse(bad_report["ok"])
+                self.assertFalse(bad_report["models"][0]["ok"])
+
+            downloaded_repos: list[str] = []
+
+            def _fake_snapshot(repo_id: str, revision: str, local_dir: str, token: str | None = None) -> str:
+                downloaded_repos.append(repo_id)
+                Path(local_dir).mkdir(parents=True, exist_ok=True)
+                return local_dir
+
+            fake_hf_hub = MagicMock()
+            fake_hf_hub.snapshot_download = _fake_snapshot
+            with (
+                patch.dict(sys.modules, {"huggingface_hub": fake_hf_hub}),
+                patch("ocr_benchmark.lifecycle._read_linux_available_memory_gb", return_value=62.0),
+            ):
+                pull_model_weights(spec, tmp_path / "data")
+                self.assertEqual(downloaded_repos, ["Qwen/Qwen3.6-35B-A3B-FP8"])
+                self.assertEqual(spec.hf_repo_id, "Qwen/Qwen3.6-35B-A3B-FP8")
+                self.assertEqual(spec.vllm_serve_args[spec.vllm_serve_args.index("--dtype") + 1], "auto")
 
 
 if __name__ == "__main__":

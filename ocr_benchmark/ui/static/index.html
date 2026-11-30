@@ -204,9 +204,12 @@
   <button class="primary" onclick="startRun()">Start New Run</button>
   <button class="warn" onclick="pauseRun()">Pause</button>
   <button class="good" onclick="resumeRun()">Resume Checkpoint</button>
+  <button onclick="runPreflight()" title="ตรวจสอบ CUDA, HF Repo, Disk และ RAM ก่อนเริ่มรัน">Pre-Flight Check</button>
   <button onclick="promptUiToken()" title="ตั้งค่า OCR_UI_TOKEN">UI Token</button>
   <span id="runStateText" style="color:var(--muted);font-size:0.86rem;margin-left:auto;">Idle</span>
 </div>
+
+<div id="preflightPanel" class="card" style="display:none;margin:12px 24px 0;"></div>
 
 <div class="tabs">
   <button class="tab-btn active" onclick="switchTab('live', this)">1. สถานะการรันสด (Live Ephemeral)</button>
@@ -548,6 +551,41 @@ async function resumeRun() {
   });
   if (res.run_id) currentRunId = res.run_id;
   await refreshStatus();
+}
+
+async function runPreflight() {
+  const panel = document.getElementById('preflightPanel');
+  panel.style.display = 'block';
+  panel.innerHTML = '<strong>กำลังตรวจสอบความพร้อม (Pre-Flight Check)...</strong>';
+  try {
+    const pf = await fetchJson('/api/preflight');
+    const sys = pf.system || {};
+    const vllm = pf.vllm_docker || {};
+    const rows = (pf.models || []).map(m => {
+      const badge = m.ok ? '<span style="color:var(--green);font-weight:700;">PASS</span>' : '<span style="color:var(--red);font-weight:700;">FAIL</span>';
+      const notes = (m.notes || []).length ? `<div style="color:var(--yellow);font-size:0.78rem;">${escapeHtml(m.notes.join('; '))}</div>` : '';
+      return `<tr>
+        <td>${badge}</td>
+        <td><strong>${escapeHtml(m.name)}</strong></td>
+        <td>${escapeHtml(m.container_group)}</td>
+        <td>${escapeHtml(m.engine_detail)}</td>
+        <td>${escapeHtml(m.hf_repo_id || 'local')} (${escapeHtml(m.repo_detail)})${notes}</td>
+      </tr>`;
+    }).join('');
+    panel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong>Pre-Flight Status: ${pf.ok ? '<span style="color:var(--green)">ALL READY</span>' : '<span style="color:var(--red)">ACTION NEEDED</span>'}</strong>
+        <button onclick="document.getElementById('preflightPanel').style.display='none'">ปิด</button>
+      </div>
+      <div style="font-size:0.84rem;color:var(--muted);margin-bottom:8px;">
+        RAM Free: ${sys.avail_ram_gb ?? '--'} GB | Disk Free: ${sys.free_disk_gb ?? '--'} GB | Cache: ${sys.ephemeral_cache_gb ?? 0} GB |
+        vLLM CUDA: ${vllm.ok ? '<span style="color:var(--green)">OK</span>' : '<span style="color:var(--red)">FAIL</span>'} (${escapeHtml(vllm.detail || '')})
+      </div>
+      <table><thead><tr><th>Status</th><th>Model</th><th>Group</th><th>Engine / CUDA</th><th>HF Repo</th></tr></thead><tbody>${rows}</tbody></table>
+    `;
+  } catch (err) {
+    panel.innerHTML = `<span style="color:var(--red)">Pre-Flight Failed: ${escapeHtml(String(err))}</span>`;
+  }
 }
 
 (async function init() {

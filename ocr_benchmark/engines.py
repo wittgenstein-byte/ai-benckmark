@@ -525,7 +525,14 @@ class DoclingEasyOCREngine(OCREngineAdapter):
         from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption  # type: ignore
 
         langs = list(self._spec.engine_options.get("lang", ["th", "en"]))
-        use_gpu = bool(self._spec.engine_options.get("use_gpu", True))
+        cuda_ok = False
+        try:
+            import torch  # type: ignore
+
+            cuda_ok = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_ok = False
+        use_gpu = bool(self._spec.engine_options.get("use_gpu", True)) and cuda_ok
         ocr_opts = EasyOcrOptions(lang=langs, use_gpu=use_gpu)
         pipe_opts = PdfPipelineOptions()
         pipe_opts.do_ocr = True

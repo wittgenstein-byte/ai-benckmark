@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
 
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
 from ocr_benchmark.dataset import prepare_benchmark_dataset
+from ocr_benchmark.preflight import run_preflight_checks
 from ocr_benchmark.runner import run_ocr_suite
 from ocr_benchmark.ui.server import BenchmarkUIController, serve_ui
 
@@ -102,6 +104,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Fetch and cache the stratified human_verified sample manifest and images, then exit.",
     )
     parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Run non-destructive environment, vLLM CUDA, local OCR engine, memory, disk, and HF repo checks.",
+    )
+    parser.add_argument(
         "--serve-ui",
         action="store_true",
         help="Launch the Web UI dashboard on --host:--port (default 127.0.0.1:8080).",
@@ -144,6 +151,30 @@ def main(argv: list[str] | None = None) -> int:
     effective_limit = args.limit if args.limit is not None else bench_cfg.sample_size
     backend_override = "mock" if args.backend == "mock" else None
     hf_token = os.environ.get("HF_TOKEN") or None
+
+    if args.preflight:
+        preflight_models = _select_models(args, models) if (args.models or args.all_models) else list(models.values())
+        report = run_preflight_checks(
+            bench_config=bench_cfg,
+            models=preflight_models,
+            use_docker=not args.no_docker,
+            hf_token=hf_token,
+        )
+        sys_info = report["system"]
+        print(
+            f"[Preflight] RAM Available: {sys_info['avail_ram_gb']} GB | "
+            f"Free Disk: {sys_info['free_disk_gb']} GB | Ephemeral Cache: {sys_info['ephemeral_cache_gb']} GB"
+        )
+        print(f"[Preflight] vLLM Docker CUDA: {'OK' if report['vllm_docker'].get('ok') else 'FAIL'} — {report['vllm_docker'].get('detail')}")
+        for item in report["models"]:
+            status = "PASS" if item["ok"] else "FAIL"
+            notes_txt = f" ({'; '.join(item['notes'])})" if item.get("notes") else ""
+            print(
+                f"  - [{status}] {item['name']} ({item['container_group']}): "
+                f"engine={item['engine_detail']} | repo={item['hf_repo_id'] or 'local'} [{item['repo_detail']}]{notes_txt}"
+            )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["ok"] else 2
 
     if args.prepare_dataset_only:
         samples, manifest = prepare_benchmark_dataset(

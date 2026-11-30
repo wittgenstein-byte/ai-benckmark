@@ -19,8 +19,14 @@ else
   WANT_ARCH="amd64"
 fi
 
+DRIVER_MAJOR=0
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+  DRIVER_VERSION="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | tr -d '[:space:]')"
+  DRIVER_MAJOR="${DRIVER_VERSION%%.*}"
+  if ! [[ "${DRIVER_MAJOR}" =~ ^[0-9]+$ ]]; then
+    DRIVER_MAJOR=0
+  fi
 else
   echo "WARNING: nvidia-smi not found on host."
 fi
@@ -112,6 +118,18 @@ CURRENT_BASE_VLLM="$(get_env_var "BASE_VLLM_IMAGE" || true)"
 if [[ "${CURRENT_BASE_VLLM}" == "nvcr.io/nvidia/vllm:latest" ]]; then
   set_env_var "BASE_VLLM_IMAGE" ""
 fi
+CURRENT_BASE_PYTORCH="$(get_env_var "BASE_PYTORCH_IMAGE" || true)"
+if (( DRIVER_MAJOR > 0 && DRIVER_MAJOR < 595 )); then
+  echo "Detected NVIDIA Driver major ${DRIVER_MAJOR} (< 595); ensuring CUDA images are compatible with Driver 580+."
+  if [[ "${CURRENT_BASE_VLLM}" =~ :26\.0[2-9] ]]; then
+    echo "Clearing incompatible BASE_VLLM_IMAGE (${CURRENT_BASE_VLLM}) for Driver ${DRIVER_MAJOR}."
+    set_env_var "BASE_VLLM_IMAGE" ""
+  fi
+  if [[ "${CURRENT_BASE_PYTORCH}" =~ :26\.0[2-9] ]]; then
+    echo "Clearing incompatible BASE_PYTORCH_IMAGE (${CURRENT_BASE_PYTORCH}) for Driver ${DRIVER_MAJOR}."
+    set_env_var "BASE_PYTORCH_IMAGE" ""
+  fi
+fi
 
 chmod 600 "${ENV_FILE}"
 
@@ -181,21 +199,59 @@ resolve_arm64_image() {
   return 1
 }
 
+VLLM_TAG_REGEX='^(vllm/vllm-openai|nvcr\.io/nvidia/vllm|timothystewart6/vllm-gb10):'
+PYTORCH_TAG_REGEX='^nvcr\.io/nvidia/pytorch:2(5\.|6\.0[12])'
+VLLM_CANDIDATES=(
+  "vllm/vllm-openai:cu130-nightly"
+  "nvcr.io/nvidia/vllm:26.01-py3"
+  "nvcr.io/nvidia/vllm:25.12.post1-py3"
+  "nvcr.io/nvidia/vllm:25.12-py3"
+  "nvcr.io/nvidia/vllm:25.11-py3"
+  "nvcr.io/nvidia/vllm:25.10-py3"
+  "nvcr.io/nvidia/vllm:25.09-py3"
+  "timothystewart6/vllm-gb10:latest"
+  "vllm/vllm-openai:latest"
+  "vllm/vllm-openai:nightly"
+)
+PYTORCH_CANDIDATES=(
+  "nvcr.io/nvidia/pytorch:26.01-py3"
+  "nvcr.io/nvidia/pytorch:25.12-py3"
+  "nvcr.io/nvidia/pytorch:25.11-py3"
+  "nvcr.io/nvidia/pytorch:25.10-py3"
+  "nvcr.io/nvidia/pytorch:25.09-py3"
+  "python:3.12-bookworm"
+)
+if (( DRIVER_MAJOR > 0 && DRIVER_MAJOR < 595 )); then
+  VLLM_TAG_REGEX='^(vllm/vllm-openai:(cu130-nightly|latest|nightly)|nvcr\.io/nvidia/vllm:2(5\.|6\.01)|timothystewart6/vllm-gb10:)'
+  PYTORCH_TAG_REGEX='^nvcr\.io/nvidia/pytorch:2(5\.|6\.01)'
+  VLLM_CANDIDATES=(
+    "vllm/vllm-openai:cu130-nightly"
+    "nvcr.io/nvidia/vllm:25.12.post1-py3"
+    "nvcr.io/nvidia/vllm:25.12-py3"
+    "nvcr.io/nvidia/vllm:26.01-py3"
+    "nvcr.io/nvidia/vllm:25.11-py3"
+    "nvcr.io/nvidia/vllm:25.10-py3"
+    "nvcr.io/nvidia/vllm:25.09-py3"
+    "timothystewart6/vllm-gb10:latest"
+    "vllm/vllm-openai:latest"
+    "vllm/vllm-openai:nightly"
+  )
+  PYTORCH_CANDIDATES=(
+    "nvcr.io/nvidia/pytorch:25.12-py3"
+    "nvcr.io/nvidia/pytorch:26.01-py3"
+    "nvcr.io/nvidia/pytorch:25.11-py3"
+    "nvcr.io/nvidia/pytorch:25.10-py3"
+    "nvcr.io/nvidia/pytorch:25.09-py3"
+    "python:3.12-bookworm"
+  )
+fi
+
 echo "Resolving compatible ${DOCKER_PLATFORM} base images..."
 if ! RESOLVED_VLLM_BASE="$(resolve_arm64_image \
   "BASE_VLLM_IMAGE" \
   "${BASE_VLLM_IMAGE:-}" \
-  '^(vllm/vllm-openai|nvcr\.io/nvidia/vllm|timothystewart6/vllm-gb10):' \
-  "vllm/vllm-openai:cu130-nightly" \
-  "nvcr.io/nvidia/vllm:26.01-py3" \
-  "nvcr.io/nvidia/vllm:25.12.post1-py3" \
-  "nvcr.io/nvidia/vllm:25.12-py3" \
-  "nvcr.io/nvidia/vllm:25.11-py3" \
-  "nvcr.io/nvidia/vllm:25.10-py3" \
-  "nvcr.io/nvidia/vllm:25.09-py3" \
-  "timothystewart6/vllm-gb10:latest" \
-  "vllm/vllm-openai:latest" \
-  "vllm/vllm-openai:nightly")"; then
+  "${VLLM_TAG_REGEX}" \
+  "${VLLM_CANDIDATES[@]}")"; then
   echo "ERROR: Could not find a ${DOCKER_PLATFORM} vLLM base image." >&2
   echo "Hint: If using NVIDIA NGC, verify network/login ('docker login nvcr.io') or set BASE_VLLM_IMAGE=<valid_tag> in ${ENV_FILE}." >&2
   exit 1
@@ -204,13 +260,8 @@ fi
 if ! RESOLVED_PYTORCH_BASE="$(resolve_arm64_image \
   "BASE_PYTORCH_IMAGE" \
   "${BASE_PYTORCH_IMAGE:-}" \
-  '^nvcr\.io/nvidia/pytorch:2(5\.|6\.0[12])' \
-  "nvcr.io/nvidia/pytorch:26.01-py3" \
-  "nvcr.io/nvidia/pytorch:25.12-py3" \
-  "nvcr.io/nvidia/pytorch:25.11-py3" \
-  "nvcr.io/nvidia/pytorch:25.10-py3" \
-  "nvcr.io/nvidia/pytorch:25.09-py3" \
-  "python:3.12-bookworm")"; then
+  "${PYTORCH_TAG_REGEX}" \
+  "${PYTORCH_CANDIDATES[@]}")"; then
   echo "ERROR: Could not find a ${DOCKER_PLATFORM} PyTorch/Python base image." >&2
   echo "Hint: Set BASE_PYTORCH_IMAGE=<valid_tag> in ${ENV_FILE}." >&2
   exit 1
@@ -235,6 +286,13 @@ DOCKER_BUILDKIT=1 docker build \
   -f docker/ocr/Dockerfile.vllm.spark \
   --build-arg "BASE_VLLM_IMAGE=${RESOLVED_VLLM_BASE}" \
   -t ocr-vllm-spark:latest .
+
+echo "Verifying CUDA availability inside ocr-vllm-spark:latest..."
+if ! docker run --rm --gpus all ocr-vllm-spark:latest python3 -c "import torch, vllm; print('vLLM:', vllm.__version__, 'CUDA available:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA is NOT available inside vLLM container (check host NVIDIA driver vs base CUDA image)'"; then
+  echo "ERROR: ocr-vllm-spark:latest cannot access GPU CUDA on this host driver." >&2
+  echo "Hint: Try setting BASE_VLLM_IMAGE=vllm/vllm-openai:cu130-nightly or nvcr.io/nvidia/vllm:25.12-py3 in ${ENV_FILE} and re-run." >&2
+  exit 1
+fi
 
 DOCKER_BUILDKIT=1 docker build \
   --platform "${DOCKER_PLATFORM}" \

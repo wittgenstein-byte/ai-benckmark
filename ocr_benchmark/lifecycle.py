@@ -48,6 +48,8 @@ def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
         "HF_HOME": str(hf_dir),
         "HUGGINGFACE_HUB_CACHE": str(hf_dir / "hub"),
         "PADDLE_PDX_CACHE_HOME": str(paddle_dir),
+        "PADDLE_PDX_MODEL_SOURCE": "BOS",
+        "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True",
         "EASYOCR_MODULE_PATH": str(easyocr_dir),
         "TORCH_HOME": str(torch_dir),
         "TESSDATA_PREFIX": str(tess_dir),
@@ -93,6 +95,25 @@ def pull_model_weights(
                 url = f"https://github.com/tesseract-ocr/tessdata_best/raw/main/{lang_code}.traineddata"
                 urllib.request.urlretrieve(url, str(target))
     elif spec.engine_type in {"vllm_vision", "openthai_md", "akson_ocr"} and spec.hf_repo_id:
+        min_bf16_gb = spec.engine_options.get("min_free_mem_gb_for_bf16")
+        fallback_repo = str(spec.engine_options.get("fallback_hf_repo_id", "")).strip()
+        avail_gb = _read_linux_available_memory_gb()
+        if min_bf16_gb is not None and fallback_repo and avail_gb is not None:
+            try:
+                threshold_gb = float(min_bf16_gb)
+            except (TypeError, ValueError):
+                threshold_gb = 0.0
+            if threshold_gb > 0 and avail_gb < threshold_gb:
+                print(
+                    f"[Memory Guard] {spec.name}: host MemAvailable={avail_gb:.1f}GB < {threshold_gb:.1f}GB; "
+                    f"switching {spec.hf_repo_id} -> {fallback_repo}"
+                )
+                spec.hf_repo_id = fallback_repo
+                spec.revision = str(spec.engine_options.get("fallback_revision", "main"))
+                for idx, tok in enumerate(spec.vllm_serve_args):
+                    if tok == "--dtype" and idx + 1 < len(spec.vllm_serve_args) and spec.vllm_serve_args[idx + 1] == "bfloat16":
+                        spec.vllm_serve_args[idx + 1] = "auto"
+
         model_dir = cache_dir / "model"
         model_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -171,8 +192,8 @@ def _detect_workspace_host_root() -> str:
     return ""
 
 
-def _read_linux_available_memory_ratio() -> float | None:
-    """Return MemAvailable / MemTotal from /proc/meminfo when available."""
+def _read_linux_meminfo_kb() -> tuple[int, int] | None:
+    """Return `(MemTotal_kB, MemAvailable_kB)` from `/proc/meminfo` on Linux."""
     meminfo = Path("/proc/meminfo")
     if not meminfo.exists():
         return None
@@ -188,10 +209,28 @@ def _read_linux_available_memory_ratio() -> float | None:
         total_kb = vals.get("MemTotal", 0)
         avail_kb = vals.get("MemAvailable", vals.get("MemFree", 0))
         if total_kb > 0:
-            return max(0.0, min(1.0, avail_kb / total_kb))
+            return total_kb, avail_kb
     except Exception:
         return None
     return None
+
+
+def _read_linux_available_memory_ratio() -> float | None:
+    """Return MemAvailable / MemTotal in [0, 1] from `/proc/meminfo` when running on Linux."""
+    info = _read_linux_meminfo_kb()
+    if info is None:
+        return None
+    total_kb, avail_kb = info
+    return max(0.0, min(1.0, avail_kb / total_kb))
+
+
+def _read_linux_available_memory_gb() -> float | None:
+    """Return MemAvailable in GiB from `/proc/meminfo` when running on Linux."""
+    info = _read_linux_meminfo_kb()
+    if info is None:
+        return None
+    _, avail_kb = info
+    return avail_kb / (1024.0 * 1024.0)
 
 
 def _clamp_vllm_args_to_available_memory(

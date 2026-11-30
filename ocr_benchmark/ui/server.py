@@ -20,6 +20,7 @@ from ocr_benchmark.checkpoint import load_commits_index
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import char_edit_distance_and_opcodes
 from ocr_benchmark.normalize import normalize_thai_ocr_text
+from ocr_benchmark.preflight import run_preflight_checks
 from ocr_benchmark.runner import generate_run_id, run_ocr_suite
 from ocr_benchmark.visualizer import build_diff_spans, sanitize_slug
 
@@ -384,6 +385,14 @@ class BenchmarkUIController:
         req.setdefault("resume_run_id", self._active_run_id or self._latest_run_id())
         return self.start_run(req)
 
+    def get_preflight(self) -> dict[str, Any]:
+        return run_preflight_checks(
+            bench_config=self.bench_config,
+            models=list(self.models.values()),
+            use_docker=self.use_docker,
+            hf_token=self.hf_token,
+        )
+
 
 def _index_html_bytes() -> bytes:
     index_path = _STATIC_DIR / "index.html"
@@ -427,6 +436,11 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
     def status(request: Request) -> dict[str, Any]:
         _require_auth(request)
         return controller.get_status()
+
+    @app.get("/api/preflight")
+    def preflight(request: Request) -> dict[str, Any]:
+        _require_auth(request)
+        return controller.get_preflight()
 
     @app.get("/api/runs")
     def runs(request: Request) -> dict[str, Any]:
@@ -535,6 +549,9 @@ def create_stdlib_http_server(
 
             if path == "/api/status":
                 self._send_json(controller.get_status())
+                return
+            if path == "/api/preflight":
+                self._send_json(controller.get_preflight())
                 return
             if path == "/api/runs":
                 self._send_json({"runs": controller.list_runs()})
