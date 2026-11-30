@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,74 @@ class OCRSample:
     human_verified: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
     ground_truth_table: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "OCRSample":
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+def load_gt_overrides(data_dir: str | Path) -> dict[str, dict[str, Any]]:
+    """Load user-edited Ground Truth overrides from `<data_dir>/gt_overrides.json`."""
+    path = Path(data_dir) / "gt_overrides.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("overrides"), dict):
+            return dict(payload["overrides"])
+        if isinstance(payload, dict):
+            return dict(payload)
+    except Exception:
+        pass
+    return {}
+
+
+def save_gt_override(
+    data_dir: str | Path,
+    doc_id: str,
+    ground_truth: str,
+    ground_truth_table: str = "",
+    original_gt: str | None = None,
+) -> Path:
+    """Persist a user-edited Ground Truth override keyed by `doc_id`."""
+    root = Path(data_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "gt_overrides.json"
+    overrides = load_gt_overrides(root)
+    prev = dict(overrides.get(doc_id) or {})
+    orig = prev.get("ground_truth_original")
+    if orig is None and original_gt is not None:
+        orig = original_gt
+    overrides[doc_id] = {
+        "ground_truth": ground_truth,
+        "ground_truth_table": ground_truth_table,
+        "ground_truth_original": orig if orig is not None else ground_truth,
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    path.write_text(
+        json.dumps({"overrides": overrides}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _apply_gt_overrides_to_samples(samples: list[OCRSample], data_dir: str | Path) -> list[OCRSample]:
+    overrides = load_gt_overrides(data_dir)
+    if not overrides:
+        return samples
+    for s in samples:
+        ov = overrides.get(s.doc_id)
+        if not isinstance(ov, dict):
+            continue
+        if isinstance(ov.get("ground_truth"), str) and ov["ground_truth"].strip():
+            s.metadata = dict(s.metadata or {})
+            s.metadata.setdefault("ground_truth_original", s.ground_truth)
+            s.metadata["gt_edited"] = True
+            s.ground_truth = ov["ground_truth"]
+            if "ground_truth_table" in ov:
+                s.ground_truth_table = str(ov.get("ground_truth_table") or "")
+    return samples
 
 
 def _safe_token(value: str) -> str:
@@ -313,12 +382,15 @@ def prepare_benchmark_dataset(
         )
         if matches or limit is not None:
             raw_samples = manifest.get("samples", [])[:effective_size]
-            loaded = [OCRSample(**item) for item in raw_samples]
+            loaded = [OCRSample.from_dict(item) for item in raw_samples]
             if loaded and all(Path(s.image_path).exists() for s in loaded):
+                loaded = _apply_gt_overrides_to_samples(loaded, config.data_dir)
                 return loaded, manifest
 
     if synthetic_fallback:
-        return generate_synthetic_thai_samples(cache_dir, sample_size=effective_size, seed=config.sample_seed)
+        samples, manifest = generate_synthetic_thai_samples(cache_dir, sample_size=effective_size, seed=config.sample_seed)
+        samples = _apply_gt_overrides_to_samples(samples, config.data_dir)
+        return samples, manifest
 
     try:
         from datasets import get_dataset_config_names, load_dataset  # type: ignore
@@ -446,6 +518,7 @@ def prepare_benchmark_dataset(
             )
         )
 
+    samples = _apply_gt_overrides_to_samples(samples, config.data_dir)
     manifest = {
         "dataset_id": config.dataset_id,
         "only_human_verified": config.only_human_verified,

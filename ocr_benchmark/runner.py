@@ -17,7 +17,12 @@ from typing import Any, Callable
 from llm_benchmark.monitor import BottleneckDiagnosis, SystemMonitor, SystemSummary, diagnose_bottleneck, summarize_system_samples
 from ocr_benchmark.checkpoint import CheckpointManager, record_model_commit
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
-from ocr_benchmark.dataset import OCRSample, prepare_benchmark_dataset
+from ocr_benchmark.dataset import (
+    OCRSample,
+    extract_ground_truth_table,
+    prepare_benchmark_dataset,
+    save_gt_override,
+)
 from ocr_benchmark.engines import create_ocr_engine
 from ocr_benchmark.lifecycle import DockerModelOrchestrator, pull_model_weights, purge_model_weights
 from ocr_benchmark.metrics import PageEvalMetrics, aggregate_model_metrics, evaluate_page
@@ -698,4 +703,272 @@ def re_evaluate_run(
         "models_completed": len(final_results),
         "written": {k: str(v) for k, v in written.items()},
         "results": final_results,
+    }
+
+
+def _patch_manifest_gt(manifest_path: Path, doc_id: str, new_gt: str, new_gt_tbl: str) -> tuple[dict[str, Any], str | None]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    orig_gt: str | None = None
+    changed = False
+    for sample in manifest.get("samples", []):
+        if str(sample.get("doc_id", "")) == doc_id:
+            meta = dict(sample.get("metadata") or {})
+            meta.setdefault("ground_truth_original", str(sample.get("ground_truth", "")))
+            meta["gt_edited"] = True
+            orig_gt = str(meta["ground_truth_original"])
+            sample["metadata"] = meta
+            sample["ground_truth"] = new_gt
+            sample["ground_truth_table"] = new_gt_tbl
+            changed = True
+    if changed:
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest, orig_gt
+
+
+def update_page_ground_truth(
+    bench_config: OCRBenchmarkConfig,
+    doc_id: str,
+    new_ground_truth: str,
+    run_id: str | None = None,
+    new_ground_truth_table: str | None = None,
+    configured_models: dict[str, OCRModelSpec] | None = None,
+    save_diffs: bool = True,
+) -> dict[str, Any]:
+    """Update Ground Truth for one `doc_id`, persist override, and re-score all models in the run."""
+    if not new_ground_truth or not new_ground_truth.strip():
+        raise ValueError("Ground truth text must not be empty.")
+
+    output_root = Path(bench_config.output_dir)
+    run_dir = _resolve_latest_run_dir(output_root, run_id)
+    active_run_id = run_dir.name
+
+    gt_tbl = (
+        new_ground_truth_table.strip()
+        if new_ground_truth_table is not None
+        else extract_ground_truth_table({}, new_ground_truth)
+    )
+
+    manifest_path = run_dir / "sample_manifest_100.json"
+    manifest: dict[str, Any] = {}
+    original_gt: str | None = None
+    if manifest_path.exists():
+        manifest, m_orig = _patch_manifest_gt(manifest_path, doc_id, new_ground_truth, gt_tbl)
+        if m_orig is not None:
+            original_gt = m_orig
+
+    data_root = Path(bench_config.data_dir)
+    if data_root.exists():
+        for cached_manifest in data_root.glob("dataset_*/sample_manifest_100.json"):
+            try:
+                _, c_orig = _patch_manifest_gt(cached_manifest, doc_id, new_ground_truth, gt_tbl)
+                if original_gt is None and c_orig is not None:
+                    original_gt = c_orig
+            except Exception:
+                continue
+
+    lb_path = run_dir / "leaderboard.json"
+    existing_by_name: dict[str, dict[str, Any]] = {}
+    if lb_path.exists():
+        try:
+            old_lb = json.loads(lb_path.read_text(encoding="utf-8"))
+            for item in old_lb.get("models", []):
+                m_name = str(item.get("model", {}).get("name", ""))
+                if m_name:
+                    existing_by_name[m_name] = item
+        except Exception:
+            pass
+
+    models_root = run_dir / "models"
+    updated_models: list[str] = []
+    if models_root.exists():
+        for model_dir in sorted(models_root.iterdir(), key=lambda p: p.name):
+            if not model_dir.is_dir():
+                continue
+            pred_file = model_dir / "predictions.jsonl"
+            if not pred_file.exists():
+                continue
+
+            by_doc: dict[str, dict[str, Any]] = {}
+            for line in pred_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                d_id = str(rec.get("doc_id", ""))
+                if d_id:
+                    by_doc[d_id] = rec
+            if doc_id not in by_doc:
+                continue
+
+            ordered_records = sorted(by_doc.values(), key=lambda r: int(r.get("sample_index", 0)))
+            target_rec = by_doc[doc_id]
+
+            orig_gt_rec = str(target_rec.get("ground_truth_original") or target_rec.get("ground_truth", ""))
+            if original_gt is None:
+                original_gt = orig_gt_rec
+            target_rec["ground_truth_original"] = orig_gt_rec
+            target_rec["gt_edited"] = True
+            target_rec["ground_truth"] = new_ground_truth
+            target_rec["ground_truth_table"] = gt_tbl
+
+            old_pm = PageEvalMetrics.from_dict(target_rec.get("metrics", {}))
+            pm, gt_norm, pred_norm, opcodes = evaluate_page(
+                doc_id=doc_id,
+                config_name=str(target_rec.get("config_name", "")),
+                gt_raw=new_ground_truth,
+                pred_raw=str(target_rec.get("prediction", "")),
+                latency_ms=old_pm.latency_ms,
+                ttft_ms=old_pm.ttft_ms,
+                decode_tps=old_pm.decode_tps,
+                output_tokens=old_pm.output_tokens,
+                success=old_pm.success,
+                error=old_pm.error,
+                gt_table_raw=gt_tbl,
+            )
+            target_rec["gt_norm"] = gt_norm
+            target_rec["pred_norm"] = pred_norm
+            target_rec["table_order_mode"] = pm.table_order_mode
+            target_rec["metrics"] = asdict(pm)
+
+            model_name = model_dir.name
+            old_payload = existing_by_name.get(model_name)
+            if old_payload is None:
+                for k, v in existing_by_name.items():
+                    if sanitize_slug(k) == model_dir.name:
+                        model_name = k
+                        old_payload = v
+                        break
+            if configured_models and model_name not in configured_models:
+                for k in configured_models:
+                    if sanitize_slug(k) == model_dir.name:
+                        model_name = k
+                        break
+
+            if configured_models and model_name in configured_models:
+                spec = configured_models[model_name]
+            elif old_payload and isinstance(old_payload.get("model"), dict):
+                spec = OCRModelSpec.from_dict(old_payload["model"])
+            else:
+                spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
+
+            all_pages_pm = [PageEvalMetrics.from_dict(r.get("metrics", {})) for r in ordered_records]
+            old_metrics = (old_payload or {}).get("metrics", {})
+            total_inf_s = float(
+                old_metrics.get("total_inference_s")
+                or max(1e-3, sum(p.latency_ms for p in all_pages_pm) / 1000.0)
+            )
+            agg = aggregate_model_metrics(
+                pages=all_pages_pm,
+                total_inference_s=total_inf_s,
+                pull_time_s=float(old_metrics.get("pull_time_s", 0.0)),
+                load_ready_time_s=float(old_metrics.get("load_ready_time_s", 0.0)),
+                model_disk_gb=float(old_metrics.get("model_disk_gb", 0.0)),
+                purged_freed_gb=float(old_metrics.get("purged_freed_gb", 0.0)),
+                weights_purged=bool(old_metrics.get("weights_purged", False)),
+            )
+
+            safe_model = sanitize_slug(spec.name)
+            all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
+            worst_dir = run_dir / "diff_images" / safe_model / "worst_10"
+            if save_diffs:
+                art = render_page_diff_artifacts(
+                    run_dir=run_dir,
+                    model_name=spec.name,
+                    sample_index=int(target_rec.get("sample_index", 0)),
+                    source_image_path=Path(str(target_rec.get("image_path", ""))),
+                    page_metrics=pm,
+                    gt_raw=new_ground_truth,
+                    pred_raw=str(target_rec.get("prediction", "")),
+                    gt_norm=gt_norm,
+                    pred_norm=pred_norm,
+                    opcodes=opcodes,
+                    model_p95_ms=agg.latency_p95_ms,
+                    pred_boxes=target_rec.get("pred_boxes"),
+                )
+                target_rec["diff_image_path"] = str(art["png_path"])
+                target_rec["diff_html_path"] = str(art["html_path"])
+                target_rec["annotated_image_path"] = str(art["annotated_path"])
+                populate_worst_k_images(
+                    run_dir=run_dir,
+                    model_name=spec.name,
+                    records=ordered_records,
+                    k=bench_config.worst_k_images,
+                )
+
+            pred_file.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in ordered_records) + "\n",
+                encoding="utf-8",
+            )
+
+            sys_dict = (old_payload or {}).get("system") or {}
+            sys_summary = (
+                SystemSummary(**{k: v for k, v in sys_dict.items() if k in SystemSummary.__dataclass_fields__})
+                if sys_dict
+                else summarize_system_samples([])
+            )
+            b_dict = (old_payload or {}).get("bottleneck") or {}
+            bottleneck = (
+                BottleneckDiagnosis(**{k: v for k, v in b_dict.items() if k in BottleneckDiagnosis.__dataclass_fields__})
+                if b_dict
+                else diagnose_bottleneck(sys_summary)
+            )
+            commit_entry = dict((old_payload or {}).get("commit") or {})
+            if not commit_entry:
+                commit_entry = record_model_commit(run_dir=run_dir, run_id=active_run_id, spec=spec, agg=agg, auto_git_commit=False)
+            else:
+                commit_entry.update(
+                    {
+                        "micro_cer": round(agg.micro_cer, 6),
+                        "char_accuracy_pct": round(agg.char_accuracy_pct, 2),
+                        "micro_word_f1": round(agg.micro_word_f1, 6),
+                        "micro_thai_wer": round(agg.micro_thai_wer, 6),
+                        "avg_teds": round(agg.avg_teds, 6) if agg.avg_teds is not None else None,
+                    }
+                )
+
+            existing_by_name[spec.name] = build_model_result_payload(
+                spec=spec,
+                agg=agg,
+                sys_summary=sys_summary,
+                bottleneck=bottleneck,
+                commit_entry=commit_entry,
+                diff_images_dir=all_pages_dir,
+                worst_10_dir=worst_dir,
+            )
+            updated_models.append(spec.name)
+
+    if not updated_models and original_gt is None:
+        raise FileNotFoundError(f"doc_id '{doc_id}' not found in run '{active_run_id}'")
+
+    save_gt_override(
+        bench_config.data_dir,
+        doc_id=doc_id,
+        ground_truth=new_ground_truth,
+        ground_truth_table=gt_tbl,
+        original_gt=original_gt,
+    )
+
+    if existing_by_name:
+        if not manifest:
+            sample_count = max((int(m["metrics"]["evaluated_pages"]) for m in existing_by_name.values()), default=0)
+            manifest = {
+                "dataset_id": bench_config.dataset_id,
+                "total_human_verified_found": sample_count,
+                "sample_size": sample_count,
+            }
+        save_leaderboard_and_report(
+            run_dir=run_dir,
+            run_id=active_run_id,
+            bench_config=bench_config,
+            manifest=manifest,
+            model_results=list(existing_by_name.values()),
+        )
+
+    return {
+        "run_id": active_run_id,
+        "doc_id": doc_id,
+        "models_updated": updated_models,
+        "has_gt_table": bool(gt_tbl),
     }

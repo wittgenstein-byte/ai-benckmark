@@ -22,7 +22,7 @@ from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import char_edit_distance_and_opcodes
 from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.preflight import run_preflight_checks
-from ocr_benchmark.runner import generate_run_id, re_evaluate_run, run_ocr_suite
+from ocr_benchmark.runner import generate_run_id, re_evaluate_run, run_ocr_suite, update_page_ground_truth
 from ocr_benchmark.table_parser import flatten_document_for_eval
 from ocr_benchmark.visualizer import build_diff_spans, sanitize_slug
 
@@ -275,6 +275,7 @@ class BenchmarkUIController:
                     "substitutions": m.get("substitutions", 0),
                     "insertions": m.get("insertions", 0),
                     "teds": m.get("teds"),
+                    "gt_edited": bool(rec.get("gt_edited", False)),
                     "latency_ms": m.get("latency_ms", 0.0),
                     "diff_image_url": self._to_media_url(rec.get("diff_image_path", "")) if rec.get("diff_image_path") else "",
                     "annotated_image_url": self._to_media_url(rec.get("annotated_image_path", "")) if rec.get("annotated_image_path") else "",
@@ -335,6 +336,9 @@ class BenchmarkUIController:
                     "config_name": rec.get("config_name", ""),
                     "metrics": rec.get("metrics", {}),
                     "ground_truth": rec.get("ground_truth", ""),
+                    "ground_truth_original": rec.get("ground_truth_original", ""),
+                    "ground_truth_table": rec.get("ground_truth_table", ""),
+                    "gt_edited": bool(rec.get("gt_edited", False)),
                     "prediction": rec.get("prediction", ""),
                     "gt_norm": gt_norm,
                     "pred_norm": pred_norm,
@@ -453,6 +457,29 @@ class BenchmarkUIController:
         self._worker_thread.start()
         return {"started": True, "run_id": str(target_run_id)}
 
+    def update_ground_truth(self, doc_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        req = body or {}
+        with self._lock:
+            if self._is_running:
+                raise RuntimeError("Cannot edit ground truth while a benchmark run is active; pause or wait first.")
+            target_run_id = str(req.get("run_id") or self._active_run_id or self._latest_run_id() or "")
+        if not target_run_id:
+            raise FileNotFoundError("No benchmark run available.")
+        new_gt = str(req.get("ground_truth", ""))
+        new_gt_tbl = req.get("ground_truth_table")
+        summary = update_page_ground_truth(
+            bench_config=self.bench_config,
+            doc_id=doc_id,
+            new_ground_truth=new_gt,
+            run_id=target_run_id,
+            new_ground_truth_table=(str(new_gt_tbl) if new_gt_tbl is not None else None),
+            configured_models=self.models,
+            save_diffs=self.bench_config.save_diff_images,
+        )
+        model_name = req.get("model")
+        updated_diff = self.get_page_diff(doc_id=doc_id, run_id=target_run_id, model_name=model_name)
+        return {"ok": True, **summary, "diff": updated_diff}
+
     def get_preflight(self) -> dict[str, Any]:
         return run_preflight_checks(
             bench_config=self.bench_config,
@@ -565,6 +592,18 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
     def control_re_evaluate(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         _require_auth(request)
         return controller.re_evaluate(payload)
+
+    @app.post("/api/pages/{doc_id}/ground-truth")
+    def update_page_gt(request: Request, doc_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        _require_auth(request)
+        try:
+            return controller.update_ground_truth(doc_id=doc_id, body=payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return app
 
@@ -686,6 +725,17 @@ def create_stdlib_http_server(
                 return
             if parsed.path == "/api/control/re-evaluate":
                 self._send_json(controller.re_evaluate(body))
+                return
+            if parsed.path.startswith("/api/pages/") and parsed.path.endswith("/ground-truth"):
+                doc_id = urllib.parse.unquote(parsed.path[len("/api/pages/") : -len("/ground-truth")])
+                try:
+                    self._send_json(controller.update_ground_truth(doc_id=doc_id, body=body))
+                except ValueError as exc:
+                    self._send_json({"detail": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError as exc:
+                    self._send_json({"detail": str(exc)}, HTTPStatus.NOT_FOUND)
+                except RuntimeError as exc:
+                    self._send_json({"detail": str(exc)}, HTTPStatus.CONFLICT)
                 return
             self._send_json({"detail": "Not found"}, HTTPStatus.NOT_FOUND)
 

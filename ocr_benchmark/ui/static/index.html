@@ -180,6 +180,9 @@
   .diff-png { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; }
   .doc-overlay-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
   @media (max-width: 1050px) { .doc-overlay-grid { grid-template-columns: 1fr; } }
+  .gt-editor-panel { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+  .gt-textarea { width: 100%; min-height: 180px; background: #ffffff; color: #0f172a; font-family: 'Noto Sans Thai', 'Segoe UI', Tahoma, sans-serif; font-size: 0.92rem; line-height: 1.7; padding: 10px; border: 2px solid var(--accent); border-radius: 8px; resize: vertical; }
+  .badge-edited { background: #064e3b; color: #6ee7b7; border: 1px solid #10b981; padding: 1px 7px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -301,6 +304,8 @@
 
 <script>
 let currentRunId = null;
+let currentDocId = null;
+let currentDiffPayload = null;
 
 function switchTab(name, btn) {
   document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
@@ -504,11 +509,12 @@ async function loadPages() {
   list.innerHTML = '';
   for (const p of (data.pages || [])) {
     const el = document.createElement('div');
-    el.className = 'page-item';
+    el.className = 'page-item' + (p.doc_id === currentDocId ? ' selected' : '');
     const td = p.true_deletions ?? p.deletions;
     const wf1 = ((p.word_f1 ?? 1) * 100).toFixed(1);
-    el.innerHTML = `<strong>#${p.sample_index} ${p.doc_id}</strong><br>
-      <small style="color:var(--muted)">${p.config_name} | CER ${(p.cer*100).toFixed(2)}% | WordF1 ${wf1}% | TrueDel:${td} Reloc:${p.relocated_chars ?? 0} Sub:${p.substitutions}</small>`;
+    const editedTag = p.gt_edited ? ' <span class="badge-edited">GT แก้ไขแล้ว</span>' : '';
+    el.innerHTML = `<strong>#${p.sample_index} ${escapeHtml(p.doc_id)}</strong>${editedTag}<br>
+      <small style="color:var(--muted)">${escapeHtml(p.config_name)} | CER ${(p.cer*100).toFixed(2)}% | WordF1 ${wf1}% | TrueDel:${td} Reloc:${p.relocated_chars ?? 0} Sub:${p.substitutions}</small>`;
     el.onclick = () => loadPageDiff(p.doc_id, model);
     list.appendChild(el);
   }
@@ -520,9 +526,17 @@ function toggleOverlayImage(mode) {
   img.src = mode === 'source' ? img.dataset.source : img.dataset.annotated;
 }
 
-async function loadPageDiff(docId, model) {
-  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
-  const d = await fetchJson(`/api/pages/${encodeURIComponent(docId)}/diff` + q);
+function withCacheBust(url, tokQ) {
+  if (!url) return '';
+  const sep = tokQ ? '&' : '?';
+  return url + tokQ + sep + '_v=' + Date.now();
+}
+
+function renderPageDiffData(d) {
+  if (!d) return;
+  currentDiffPayload = d;
+  currentDocId = d.doc_id;
+
   const gtHtml = (d.spans || []).map(s => {
     if (s.op === 'equal') return `<span class="op-eq">${escapeHtml(s.gt)}</span>`;
     if (s.op === 'delete') return `<span class="op-del" title="ตกหล่นจริง">${escapeHtml(s.gt)}</span>`;
@@ -538,17 +552,24 @@ async function loadPageDiff(docId, model) {
     if (s.op === 'insert') return `<span class="op-ins">${escapeHtml(s.pred)}</span>`;
     return `<span class="op-sub">${escapeHtml(s.pred)}</span>`;
   }).join('');
+
   const tokQ = getUiToken() ? '?token=' + encodeURIComponent(getUiToken()) : '';
-  const annUrl = d.annotated_image_url ? d.annotated_image_url + tokQ : '';
-  const srcUrl = d.source_image_url ? d.source_image_url + tokQ : '';
+  const annUrl = withCacheBust(d.annotated_image_url, tokQ);
+  const srcUrl = withCacheBust(d.source_image_url, tokQ);
+  const diffUrl = withCacheBust(d.diff_image_url, tokQ);
+
   const m = d.metrics || {};
   const td = m.true_deletions ?? m.deletions ?? 0;
   const reloc = m.relocated_chars ?? 0;
   const wf1 = ((m.word_f1 ?? 1) * 100).toFixed(1);
   const tedsStr = m.teds != null ? `TEDS ${(m.teds * 100).toFixed(1)}%` : (m.pred_table_count ? `Table Valid: ${m.pred_table_valid ? 'PASS' : 'FAIL'}` : 'TEDS: N/A');
+  const editedBadge = d.gt_edited ? ' <span class="badge-edited">GT แก้ไขแล้ว</span>' : '';
+  const restoreBtn = (d.ground_truth_original && d.ground_truth_original !== d.ground_truth)
+    ? `<button class="warn" onclick="fillGtFrom('original')">↩️ คืนค่า GT ต้นฉบับ</button>`
+    : '';
 
   document.getElementById('diffViewer').innerHTML = `
-    <h3>${escapeHtml(d.model_name)} — ${escapeHtml(d.config_name)} / ${escapeHtml(d.doc_id)}</h3>
+    <h3>${escapeHtml(d.model_name)} — ${escapeHtml(d.config_name)} / ${escapeHtml(d.doc_id)}${editedBadge}</h3>
     <p style="color:var(--muted)">CER ${(m.cer*100).toFixed(2)}% | Char Acc ${(m.char_accuracy_pct ?? 0).toFixed(1)}% | Word F1 ${wf1}% | TrueDel:${td} Reloc:${reloc} Sub:${m.substitutions ?? 0} Ins:${m.insertions ?? 0} | ${tedsStr} | Latency ${(m.latency_ms ?? 0).toFixed(1)} ms</p>
     <div class="doc-overlay-grid">
       <div>
@@ -568,14 +589,109 @@ async function loadPageDiff(docId, model) {
         ` : '<p style="color:var(--muted)">ไม่มีภาพเอกสารต้นฉบับ</p>'}
       </div>
       <div>
-        <h4>Ground Truth (human_verified) — แดง = ตกหล่นจริง | ฟ้า = สลับพิกัด</h4>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h4 style="margin:8px 0;">Ground Truth (human_verified)${editedBadge} — แดง = ตกหล่นจริง | ฟ้า = สลับพิกัด</h4>
+          <button class="primary" onclick="openGtEditor()">✏️ แก้ไข Ground Truth</button>
+        </div>
+        <div id="gtEditorPanel" class="gt-editor-panel" style="display:none;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            <button onclick="fillGtFrom('pred_norm')" title="นำข้อความแบนจากผล OCR มาเป็นตัวตั้งต้น">📋 ดึงข้อความแบนจาก OCR</button>
+            <button onclick="fillGtFrom('prediction')" title="นำข้อความดิบ/ตาราง LaTeX จากผล OCR มาเป็นตัวตั้งต้น">📋 ดึงผล OCR ดิบ (Raw/Table)</button>
+            ${restoreBtn}
+          </div>
+          <textarea id="gtEditTextarea" class="gt-textarea" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){saveGroundTruth();}"></textarea>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+            <button class="good" id="saveGtBtn" onclick="saveGroundTruth()">💾 บันทึก &amp; คำนวณใหม่ทุกโมเดล (Ctrl+Enter)</button>
+            <button onclick="closeGtEditor()">ยกเลิก</button>
+            <span id="gtSaveMsg" style="font-size:0.84rem;color:var(--muted);"></span>
+          </div>
+        </div>
         <div class="diff-box">${gtHtml}</div>
         <h4>ผล OCR (ไฮไลต์จุดผิดรายตัวอักษร)</h4>
         <div class="diff-box">${predHtml}</div>
       </div>
     </div>
-    ${d.diff_image_url ? `<h4>รูปภาพการ์ดสรุปจาก diff_images/all_pages</h4><img class="diff-png" src="${d.diff_image_url}${tokQ}" alt="Diff PNG">` : ''}
+    ${diffUrl ? `<h4>รูปภาพการ์ดสรุปจาก diff_images/all_pages</h4><img class="diff-png" src="${diffUrl}" alt="Diff PNG">` : ''}
   `;
+}
+
+function openGtEditor() {
+  const panel = document.getElementById('gtEditorPanel');
+  const ta = document.getElementById('gtEditTextarea');
+  if (!panel || !ta) return;
+  ta.value = (currentDiffPayload && currentDiffPayload.ground_truth) ? currentDiffPayload.ground_truth : '';
+  panel.style.display = 'block';
+  ta.focus();
+}
+
+function closeGtEditor() {
+  const panel = document.getElementById('gtEditorPanel');
+  if (panel) panel.style.display = 'none';
+}
+
+function fillGtFrom(source) {
+  const ta = document.getElementById('gtEditTextarea');
+  if (!ta || !currentDiffPayload) return;
+  if (source === 'pred_norm') ta.value = currentDiffPayload.pred_norm || '';
+  else if (source === 'prediction') ta.value = currentDiffPayload.prediction || '';
+  else if (source === 'original') ta.value = currentDiffPayload.ground_truth_original || currentDiffPayload.ground_truth || '';
+  ta.focus();
+}
+
+async function saveGroundTruth() {
+  if (!currentDiffPayload) return;
+  const ta = document.getElementById('gtEditTextarea');
+  const btn = document.getElementById('saveGtBtn');
+  const msg = document.getElementById('gtSaveMsg');
+  const newGt = ta ? ta.value : '';
+  if (!newGt.trim()) {
+    if (msg) { msg.style.color = 'var(--red)'; msg.textContent = 'Ground Truth ต้องไม่เป็นค่าว่าง'; }
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (msg) { msg.style.color = 'var(--accent)'; msg.textContent = 'กำลังบันทึกและคำนวณคะแนนใหม่ทุกโมเดล...'; }
+  try {
+    const tok = getUiToken();
+    const headers = {'Content-Type': 'application/json'};
+    if (tok) headers['X-UI-Token'] = tok;
+    const url = `/api/pages/${encodeURIComponent(currentDiffPayload.doc_id)}/ground-truth`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        run_id: currentRunId,
+        model: currentDiffPayload.model_name,
+        ground_truth: newGt
+      })
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      throw new Error(payload.detail || `HTTP ${res.status}`);
+    }
+    if (payload.diff) {
+      renderPageDiffData(payload.diff);
+    }
+    const afterMsg = document.getElementById('gtSaveMsg');
+    if (afterMsg) {
+      afterMsg.style.color = 'var(--green)';
+      afterMsg.textContent = `บันทึกแล้ว (${(payload.models_updated || []).length} โมเดล)`;
+    }
+    await loadPages();
+    await loadLeaderboard();
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    if (msg) { msg.style.color = 'var(--red)'; msg.textContent = `บันทึกไม่สำเร็จ: ${err.message || err}`; }
+  }
+}
+
+async function loadPageDiff(docId, model) {
+  currentDocId = docId;
+  document.querySelectorAll('#pageList .page-item').forEach(el => {
+    el.classList.toggle('selected', el.textContent.includes(docId));
+  });
+  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
+  const d = await fetchJson(`/api/pages/${encodeURIComponent(docId)}/diff` + q);
+  renderPageDiffData(d);
 }
 
 function escapeHtml(str) {
