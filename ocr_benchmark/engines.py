@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import mimetypes
 import os
@@ -563,17 +564,35 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         rec_model = str(opts.get("rec_model", "th_PP-OCRv5_mobile_rec"))
         use_gpu = bool(opts.get("use_gpu", False))
         cpu_threads = int(opts.get("cpu_threads", 4))
+        prefer_engine = str(opts.get("engine", "auto")).lower()
+        has_paddle = importlib.util.find_spec("paddle") is not None
 
         kwargs: dict[str, Any] = {
             "text_detection_model_name": det_model,
             "text_recognition_model_name": rec_model,
-            "device": "gpu" if use_gpu else "cpu",
             "use_doc_orientation_classify": False,
             "use_doc_unwarping": False,
             "use_textline_orientation": False,
         }
-        if not use_gpu:
-            kwargs["cpu_threads"] = cpu_threads
+        if prefer_engine == "onnxruntime" or (prefer_engine == "auto" and not has_paddle):
+            kwargs.update(
+                device="cpu",
+                engine="onnxruntime",
+                engine_config={
+                    "onnxruntime": {
+                        "device_type": "cpu",
+                        "providers": ["CPUExecutionProvider"],
+                        "intra_op_num_threads": cpu_threads,
+                        "inter_op_num_threads": 1,
+                        "execution_mode": "sequential",
+                        "graph_optimization_level": 99,
+                    }
+                },
+            )
+        else:
+            kwargs["device"] = "gpu" if use_gpu else "cpu"
+            if not use_gpu:
+                kwargs["cpu_threads"] = cpu_threads
         self._ocr = PaddleOCR(**kwargs)
         return self._ocr
 

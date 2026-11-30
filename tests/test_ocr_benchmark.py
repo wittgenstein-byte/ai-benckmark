@@ -370,6 +370,11 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("resolve_arm64_image", setup_text)
         self.assertIn("nvcr.io/nvidia/vllm:26.01-py3", setup_text)
 
+        pipe_dockerfile = Path("docker/ocr/Dockerfile.pipelines.spark").read_text(encoding="utf-8")
+        self.assertNotIn('--constraint ""', pipe_dockerfile)
+        self.assertIn("PIP_CONSTRAINT=/dev/null", pipe_dockerfile)
+        self.assertIn("/opt/ocr-venv", pipe_dockerfile)
+
     def test_ui_token_auth_enforced_when_configured(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
