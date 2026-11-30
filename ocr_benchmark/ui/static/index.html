@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thai OCR Benchmark Control Center (DGX Spark)</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel2: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: 'Noto Sans Thai', 'Segoe UI', Tahoma, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brand h1 { margin: 0; font-size: 1.15rem; }
+  .brand small { color: var(--muted); }
+  .sys-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    border-radius: 999px;
+    font-size: 0.82rem;
+    color: var(--text);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 12px 24px;
+    background: #0f172a;
+    border-bottom: 1px solid var(--border);
+  }
+  select, input, button {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 0.88rem;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: #0284c7; border-color: #0ea5e9; }
+  button.warn { background: #b45309; border-color: #f59e0b; }
+  button.good { background: #15803d; border-color: #22c55e; }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    padding: 12px 24px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .tab-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 8px 8px 0 0;
+    padding: 10px 16px;
+    color: var(--muted);
+  }
+  .tab-btn.active {
+    background: var(--bg);
+    color: var(--accent);
+    border-color: var(--border);
+  }
+  main { padding: 20px 24px; max-width: 1520px; margin: 0 auto; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  .grid-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 1rem; }
+  .stage-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+  }
+  .stage-purged, .stage-completed { color: var(--green); border-color: var(--green); }
+  .stage-running, .stage-pulling, .stage-warmup, .stage-rendering_diffs { color: var(--accent); border-color: var(--accent); }
+  .stage-paused { color: var(--amber); border-color: var(--amber); }
+  .progress-bar {
+    height: 8px;
+    background: var(--panel2);
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 10px 0;
+  }
+  .progress-fill { height: 100%; background: var(--accent); transition: width 0.25s; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    font-size: 0.88rem;
+  }
+  th, td {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+  th { background: var(--panel2); color: var(--muted); font-weight: 600; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .diff-layout {
+    display: grid;
+    grid-template-columns: 320px 1fr;
+    gap: 16px;
+  }
+  .page-list {
+    max-height: 75vh;
+    overflow-y: auto;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .page-item {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .page-item:hover, .page-item.selected { background: var(--panel2); }
+  .diff-viewer {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .diff-box {
+    background: #fff;
+    color: #0f172a;
+    border-radius: 8px;
+    padding: 12px;
+    line-height: 1.75;
+    margin-bottom: 12px;
+  }
+  .op-eq { color: #14532d; }
+  .op-del { background: #fecaca; color: #991b1b; padding: 1px 3px; border-radius: 3px; }
+  .op-del-pill { background: #fee2e2; color: #b91c1c; border: 1px dashed #ef4444; padding: 0 4px; border-radius: 4px; font-size: 0.85em; }
+  .op-sub { background: #fed7aa; color: #9a3412; padding: 1px 3px; border-radius: 3px; }
+  .op-ins { background: #fef08a; color: #854d0e; padding: 1px 3px; border-radius: 3px; }
+  .diff-png { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Thai Government OCR Benchmark (9 Models)</h1>
+    <small>Dataset: narawit16/thai-govern-test-ocr (100 Stratified Human-Verified Pages) | Latency: p95 only</small>
+  </div>
+  <div class="sys-pills" id="sysPills">
+    <span class="pill">CPU: --%</span>
+    <span class="pill">Unified Memory: -- GB</span>
+    <span class="pill">Free Disk: -- GB</span>
+  </div>
+</header>
+
+<div class="controls">
+  <label>Run:
+    <select id="runSelect" onchange="onRunChanged()"></select>
+  </label>
+  <label>จำนวนหน้า:
+    <input id="sampleSizeInput" type="number" min="1" max="771" value="100" style="width:80px">
+  </label>
+  <label style="display:flex;align-items:center;gap:6px;font-size:0.86rem;">
+    <input id="autoCommitChk" type="checkbox"> Auto Git Commit
+  </label>
+  <button class="primary" onclick="startRun()">Start New Run</button>
+  <button class="warn" onclick="pauseRun()">Pause</button>
+  <button class="good" onclick="resumeRun()">Resume Checkpoint</button>
+  <span id="runStateText" style="color:var(--muted);font-size:0.86rem;margin-left:auto;">Idle</span>
+</div>
+
+<div class="tabs">
+  <button class="tab-btn active" onclick="switchTab('live', this)">1. สถานะการรันสด (Live Ephemeral)</button>
+  <button class="tab-btn" onclick="switchTab('leaderboard', this)">2. ตารางอันดับ Accuracy vs Speed (p95)</button>
+  <button class="tab-btn" onclick="switchTab('commits', this)">3. จุด Checkpoint & ประวัติ Commit</button>
+  <button class="tab-btn" onclick="switchTab('diff', this)">4. ตรวจรูปไฮไลต์คำผิด (Visual Diff)</button>
+</div>
+
+<main>
+  <section id="tab-live" class="tab-pane active">
+    <div class="grid-cards" id="liveGrid"></div>
+  </section>
+
+  <section id="tab-leaderboard" class="tab-pane">
+    <div class="card" style="margin-bottom:16px;">
+      <h3>Accuracy vs Latency p95 Scatter</h3>
+      <svg id="scatterSvg" width="100%" height="260" viewBox="0 0 900 260" style="background:#0f172a;border-radius:8px;"></svg>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>โมเดล</th>
+          <th class="num">CER (%)</th>
+          <th class="num">Char Acc (%)</th>
+          <th class="num">Thai WER (%)</th>
+          <th class="num">ตกหล่น (Del)</th>
+          <th class="num">อ่านเพี้ยน (Sub)</th>
+          <th class="num">Latency p95 (ms)</th>
+          <th class="num">TTFT p95 (ms)</th>
+          <th class="num">Pages / Min</th>
+          <th class="num">Pages / Day</th>
+          <th class="num">ลบไฟล์คืน (GB)</th>
+        </tr>
+      </thead>
+      <tbody id="leaderboardBody"></tbody>
+    </table>
+  </section>
+
+  <section id="tab-commits" class="tab-pane">
+    <div class="card" style="margin-bottom:16px;">
+      <h3>ประวัติ Benchmark & Git Commits</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Commit ID</th>
+            <th>โมเดล</th>
+            <th class="num">หน้า</th>
+            <th class="num">Char Acc (%)</th>
+            <th class="num">CER (%)</th>
+            <th class="num">Latency p95 (ms)</th>
+            <th>Git HEAD / Auto-Commit</th>
+            <th>เวลา (UTC)</th>
+          </tr>
+        </thead>
+        <tbody id="commitsBody"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3>จุด Savepoint Checkpoints (ทุก 20 หน้า)</h3>
+      <div id="checkpointsContainer"></div>
+    </div>
+  </section>
+
+  <section id="tab-diff" class="tab-pane">
+    <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px;">
+      <label>โมเดล: <select id="diffModelSelect" onchange="loadPages()"></select></label>
+      <label>ตัวกรอง:
+        <select id="diffFilterSelect" onchange="loadPages()">
+          <option value="worst_10">เฉพาะ 10 หน้าที่ผิดเยอะสุด (worst_10)</option>
+          <option value="all">ทั้งหมด (All Pages)</option>
+        </select>
+      </label>
+    </div>
+    <div class="diff-layout">
+      <div class="page-list" id="pageList"></div>
+      <div class="diff-viewer" id="diffViewer">เลือกหน้าเอกสารทางซ้ายเพื่อดูภาพไฮไลต์จุดผิดและคำตกหล่นรายตัวอักษร</div>
+    </div>
+  </section>
+</main>
+
+<script>
+let currentRunId = null;
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btn.classList.add('active');
+  if (name === 'leaderboard') loadLeaderboard();
+  if (name === 'commits') loadCommits();
+  if (name === 'diff') loadPages();
+}
+
+async function fetchJson(url, opts) {
+  const res = await fetch(url, opts);
+  return await res.json();
+}
+
+async function refreshRuns() {
+  const data = await fetchJson('/api/runs');
+  const sel = document.getElementById('runSelect');
+  const prev = currentRunId || sel.value;
+  sel.innerHTML = '';
+  for (const r of (data.runs || [])) {
+    const opt = document.createElement('option');
+    opt.value = r.run_id;
+    opt.textContent = `${r.run_id} (${r.models_completed} models)`;
+    sel.appendChild(opt);
+  }
+  if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  currentRunId = sel.value || null;
+}
+
+function onRunChanged() {
+  currentRunId = document.getElementById('runSelect').value || null;
+  loadLeaderboard();
+  loadCommits();
+  loadPages();
+}
+
+async function refreshStatus() {
+  const st = await fetchJson('/api/status');
+  if (!currentRunId && st.active_run_id) currentRunId = st.active_run_id;
+  const sys = st.system || {};
+  const gpuTxt = (sys.gpus && sys.gpus.length)
+    ? `GPU: ${sys.gpus[0].gpu_util_pct}% (${(sys.gpus[0].vram_used_mb/1024).toFixed(1)} GB)`
+    : 'GPU: --';
+  document.getElementById('sysPills').innerHTML = `
+    <span class="pill">CPU: ${sys.cpu_pct ?? '--'}%</span>
+    <span class="pill">RAM: ${sys.ram_used_gb ?? '--'}/${sys.ram_total_gb ?? '--'} GB (${sys.ram_pct ?? '--'}%)</span>
+    <span class="pill">${gpuTxt}</span>
+    <span class="pill">Disk Free: ${sys.disk_free_gb ?? '--'} GB</span>
+  `;
+  document.getElementById('runStateText').textContent = st.is_running
+    ? (st.paused ? `Pausing (${st.active_run_id})...` : `Running (${st.active_run_id})`)
+    : (st.last_error ? `Error: ${st.last_error}` : `Idle (${st.active_run_id || 'no run'})`);
+
+  const grid = document.getElementById('liveGrid');
+  const diffSel = document.getElementById('diffModelSelect');
+  const hadOpts = diffSel.options.length > 0;
+  grid.innerHTML = '';
+  for (const m of (st.models || [])) {
+    if (!hadOpts) {
+      const opt = document.createElement('option');
+      opt.value = m.name;
+      opt.textContent = m.name;
+      diffSel.appendChild(opt);
+    }
+    const pct = m.total_pages ? Math.min(100, Math.round((m.completed_pages / m.total_pages) * 100)) : 0;
+    const met = m.metrics ? `Acc: ${m.metrics.char_accuracy_pct.toFixed(1)}% | p95: ${m.metrics.latency_p95_ms.toFixed(0)} ms | Freed: ${m.metrics.purged_freed_gb.toFixed(2)} GB` : (m.hf_repo_id || m.container_group);
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3>${m.name}</h3>
+        <span class="stage-badge stage-${m.stage}">${m.stage}</span>
+      </div>
+      <div style="color:var(--muted);font-size:0.82rem;">${m.display_name}</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+      <div style="display:flex;justify-content:space-between;font-size:0.82rem;">
+        <span>${m.completed_pages} / ${m.total_pages} หน้า (${pct}%)</span>
+        <span>${m.container_group}</span>
+      </div>
+      <div style="margin-top:6px;font-size:0.8rem;color:var(--muted);">${met}</div>
+    `;
+    grid.appendChild(card);
+  }
+}
+
+async function loadLeaderboard() {
+  const q = currentRunId ? `?run_id=${encodeURIComponent(currentRunId)}` : '';
+  const data = await fetchJson('/api/leaderboard' + q);
+  const tbody = document.getElementById('leaderboardBody');
+  tbody.innerHTML = '';
+  const models = data.models || [];
+  models.forEach((item, idx) => {
+    const m = item.metrics;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${idx + 1}</td>
+      <td><strong>${item.model.name}</strong></td>
+      <td class="num">${(m.micro_cer * 100).toFixed(2)}%</td>
+      <td class="num"><strong>${m.char_accuracy_pct.toFixed(2)}%</strong></td>
+      <td class="num">${(m.micro_thai_wer * 100).toFixed(2)}%</td>
+      <td class="num">${m.total_deletions}</td>
+      <td class="num">${m.total_substitutions}</td>
+      <td class="num"><strong>${m.latency_p95_ms.toFixed(1)}</strong></td>
+      <td class="num">${m.ttft_p95_ms != null ? m.ttft_p95_ms.toFixed(1) : '-'}</td>
+      <td class="num">${m.pages_per_min.toFixed(1)}</td>
+      <td class="num">${Math.round(m.pages_per_day).toLocaleString()}</td>
+      <td class="num">${m.weights_purged ? m.purged_freed_gb.toFixed(2) + ' GB' : 'retained'}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+  drawScatter(models);
+}
+
+function drawScatter(models) {
+  const svg = document.getElementById('scatterSvg');
+  if (!models.length) { svg.innerHTML = '<text x="20" y="130" fill="#94a3b8">ยังไม่มีผลลัพธ์</text>'; return; }
+  const maxP95 = Math.max(...models.map(x => x.metrics.latency_p95_ms), 100);
+  const minAcc = Math.max(0, Math.min(...models.map(x => x.metrics.char_accuracy_pct)) - 5);
+  let out = `<line x1="60" y1="220" x2="860" y2="220" stroke="#475569"/>
+             <line x1="60" y1="20" x2="60" y2="220" stroke="#475569"/>
+             <text x="420" y="248" fill="#94a3b8" font-size="12">Latency p95 (ms/page) — ยิ่งซ้ายยิ่งเร็ว</text>
+             <text x="12" y="120" fill="#94a3b8" font-size="12">Acc%</text>`;
+  for (const item of models) {
+    const x = 70 + (item.metrics.latency_p95_ms / maxP95) * 760;
+    const y = 210 - ((item.metrics.char_accuracy_pct - minAcc) / Math.max(100 - minAcc, 1)) * 180;
+    out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#38bdf8"/>
+            <text x="${(x+9).toFixed(1)}" y="${(y+4).toFixed(1)}" fill="#e2e8f0" font-size="11">${item.model.name}</text>`;
+  }
+  svg.innerHTML = out;
+}
+
+async function loadCommits() {
+  const q = currentRunId ? `?run_id=${encodeURIComponent(currentRunId)}` : '';
+  const data = await fetchJson('/api/commits' + q);
+  const tbody = document.getElementById('commitsBody');
+  tbody.innerHTML = '';
+  for (const c of (data.commits || [])) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><code>${c.commit_id}</code></td>
+      <td><strong>${c.model_name}</strong></td>
+      <td class="num">${c.succeeded_pages}/${c.evaluated_pages}</td>
+      <td class="num">${c.char_accuracy_pct.toFixed(2)}%</td>
+      <td class="num">${(c.micro_cer * 100).toFixed(2)}%</td>
+      <td class="num">${c.latency_p95_ms.toFixed(1)}</td>
+      <td><code>${c.git_head_sha}</code>${c.git_commit_sha ? ' -> <code>'+c.git_commit_sha+'</code>' : ''}</td>
+      <td>${c.timestamp_utc}</td>
+    `;
+    tbody.appendChild(tr);
+  }
+  const cpBox = document.getElementById('checkpointsContainer');
+  cpBox.innerHTML = '';
+  for (const [mName, cps] of Object.entries(data.checkpoints || {})) {
+    const div = document.createElement('div');
+    div.style.marginBottom = '10px';
+    const badges = cps.map(cp => `<span class="pill">${cp.checkpoint_id}: ${cp.completed_pages}/${cp.total_pages} (Acc ${cp.interim_char_acc_pct}%, p95 ${cp.interim_latency_p95_ms}ms)</span>`).join(' ');
+    div.innerHTML = `<strong>${mName}</strong>: ${badges || '<span style="color:var(--muted)">none</span>'}`;
+    cpBox.appendChild(div);
+  }
+}
+
+async function loadPages() {
+  const model = document.getElementById('diffModelSelect').value;
+  const filter = document.getElementById('diffFilterSelect').value;
+  if (!model) return;
+  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}&filter=${encodeURIComponent(filter)}`;
+  const data = await fetchJson('/api/pages' + q);
+  const list = document.getElementById('pageList');
+  list.innerHTML = '';
+  for (const p of (data.pages || [])) {
+    const el = document.createElement('div');
+    el.className = 'page-item';
+    el.innerHTML = `<strong>#${p.sample_index} ${p.doc_id}</strong><br>
+      <small style="color:var(--muted)">${p.config_name} | CER ${(p.cer*100).toFixed(2)}% | Del:${p.deletions} Sub:${p.substitutions} | ${p.latency_ms.toFixed(0)}ms</small>`;
+    el.onclick = () => loadPageDiff(p.doc_id, model);
+    list.appendChild(el);
+  }
+}
+
+async function loadPageDiff(docId, model) {
+  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
+  const d = await fetchJson(`/api/pages/${encodeURIComponent(docId)}/diff` + q);
+  const gtHtml = (d.spans || []).map(s => {
+    if (s.op === 'equal') return `<span class="op-eq">${escapeHtml(s.gt)}</span>`;
+    if (s.op === 'delete') return `<span class="op-del" title="ตกหล่น">${escapeHtml(s.gt)}</span>`;
+    if (s.op === 'replace') return `<span class="op-sub">${escapeHtml(s.gt)}</span>`;
+    return '';
+  }).join('');
+  const predHtml = (d.spans || []).map(s => {
+    if (s.op === 'equal') return `<span class="op-eq">${escapeHtml(s.pred)}</span>`;
+    if (s.op === 'delete') return `<span class="op-del-pill">[ตกหล่น: ${escapeHtml(s.gt)}]</span>`;
+    if (s.op === 'insert') return `<span class="op-ins">${escapeHtml(s.pred)}</span>`;
+    return `<span class="op-sub">${escapeHtml(s.pred)}</span>`;
+  }).join('');
+  document.getElementById('diffViewer').innerHTML = `
+    <h3>${d.model_name} — ${d.config_name} / ${d.doc_id}</h3>
+    <p style="color:var(--muted)">CER ${(d.metrics.cer*100).toFixed(2)}% | Char Acc ${d.metrics.char_accuracy_pct.toFixed(1)}% | Del:${d.metrics.deletions} Sub:${d.metrics.substitutions} Ins:${d.metrics.insertions} | Latency ${d.metrics.latency_ms.toFixed(1)} ms</p>
+    <h4>Ground Truth (human_verified) — แดง = ตกหล่น</h4>
+    <div class="diff-box">${gtHtml}</div>
+    <h4>ผล OCR (ไฮไลต์จุดผิดรายตัวอักษร)</h4>
+    <div class="diff-box">${predHtml}</div>
+    ${d.diff_image_url ? `<h4>รูปภาพสรุปผลจากโฟลเดอร์ diff_images</h4><img class="diff-png" src="${d.diff_image_url}" alt="Diff PNG">` : ''}
+  `;
+}
+
+function escapeHtml(str) {
+  return (str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function startRun() {
+  const sampleSize = parseInt(document.getElementById('sampleSizeInput').value || '100', 10);
+  const autoCommit = document.getElementById('autoCommitChk').checked;
+  const res = await fetchJson('/api/control/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({sample_size: sampleSize, auto_git_commit: autoCommit})
+  });
+  if (res.run_id) currentRunId = res.run_id;
+  await refreshRuns();
+  await refreshStatus();
+}
+
+async function pauseRun() {
+  await fetchJson('/api/control/pause', {method: 'POST'});
+  await refreshStatus();
+}
+
+async function resumeRun() {
+  const res = await fetchJson('/api/control/resume', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({resume_run_id: currentRunId})
+  });
+  if (res.run_id) currentRunId = res.run_id;
+  await refreshStatus();
+}
+
+(async function init() {
+  await refreshRuns();
+  await refreshStatus();
+  await loadLeaderboard();
+  setInterval(refreshStatus, 2500);
+})();
+</script>
+</body>
+</html>
