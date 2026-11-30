@@ -236,8 +236,9 @@ def classify_relocated_opcodes(
         else:
             spans.append({"op": "replace", "gt": gt_slice, "pred": pred_slice})
 
-    # Iteratively match longest common non-trivial substrings between unmatched delete & insert spans
-    for _ in range(64):
+    # Iteratively match longest common non-trivial substrings using a 4-gram prefilter
+    gram_len = max(2, min_nonspace_chars)
+    for _ in range(24):
         best_len = 0
         best_pair: tuple[int, int, int, int, int] | None = None
         del_indices = [idx for idx, sp in enumerate(spans) if sp["op"] == "delete" and _nonspace_len(sp["gt"]) >= min_nonspace_chars]
@@ -245,20 +246,44 @@ def classify_relocated_opcodes(
         if not del_indices or not ins_indices:
             break
 
+        # Cap to top-40 longest spans to prevent quadratic blowup on noisy pages
+        if len(del_indices) > 40:
+            del_indices = sorted(del_indices, key=lambda idx: len(spans[idx]["gt"]), reverse=True)[:40]
+        if len(ins_indices) > 40:
+            ins_indices = sorted(ins_indices, key=lambda idx: len(spans[idx]["pred"]), reverse=True)[:40]
+
+        gram_to_ins: dict[str, list[int]] = {}
+        for ii in ins_indices:
+            i_txt = spans[ii]["pred"]
+            seen_g: set[str] = set()
+            for pos in range(0, len(i_txt) - gram_len + 1):
+                g = i_txt[pos : pos + gram_len]
+                if g not in seen_g and g.strip():
+                    seen_g.add(g)
+                    gram_to_ins.setdefault(g, []).append(ii)
+
         for di in del_indices:
             d_txt = spans[di]["gt"]
-            for ii in ins_indices:
+            if len(d_txt) <= best_len:
+                continue
+            cand_ins: set[int] = set()
+            for pos in range(0, len(d_txt) - gram_len + 1):
+                hits = gram_to_ins.get(d_txt[pos : pos + gram_len])
+                if hits:
+                    cand_ins.update(hits)
+            for ii in cand_ins:
                 i_txt = spans[ii]["pred"]
-                sm = difflib.SequenceMatcher(None, d_txt, i_txt, autojunk=False)
+                if len(i_txt) <= best_len:
+                    continue
+                sm = difflib.SequenceMatcher(None, d_txt, i_txt, autojunk=True)
                 match = sm.find_longest_match(0, len(d_txt), 0, len(i_txt))
-                if match.size == 0:
+                if match.size == 0 or match.size <= best_len:
                     continue
                 sub = d_txt[match.a : match.a + match.size]
-                # Trim leading/trailing whitespace on the matched piece so only real text is counted
                 l_trim = len(sub) - len(sub.lstrip())
                 r_trim = len(sub) - len(sub.rstrip())
                 core_len = match.size - l_trim - r_trim
-                if core_len <= 0:
+                if core_len <= best_len:
                     continue
                 core = d_txt[match.a + l_trim : match.a + match.size - r_trim]
                 if _nonspace_len(core) >= min_nonspace_chars and len(core) > best_len:

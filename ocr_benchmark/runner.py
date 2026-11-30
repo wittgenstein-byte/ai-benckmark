@@ -537,12 +537,13 @@ def re_evaluate_run(
             spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
 
         total_pages = len(ordered_records)
+        print(f"[Re-eval] Processing {spec.name} ({total_pages} pages)...", flush=True)
         if on_progress is not None:
             on_progress({"model_name": spec.name, "stage": "re_evaluating", "run_id": active_run_id, "completed_pages": 0, "total_pages": total_pages})
 
         re_eval_pages: list[PageEvalMetrics] = []
         opcodes_by_doc: dict[str, list[Any]] = {}
-        for rec in ordered_records:
+        for idx, rec in enumerate(ordered_records, 1):
             old_pm = PageEvalMetrics.from_dict(rec.get("metrics", {}))
             gt_raw = str(rec.get("ground_truth", ""))
             pred_raw = str(rec.get("prediction", ""))
@@ -568,6 +569,8 @@ def re_evaluate_run(
             rec["metrics"] = asdict(pm)
             re_eval_pages.append(pm)
             opcodes_by_doc[pm.doc_id] = opcodes
+            if idx % 20 == 0 or idx == total_pages:
+                print(f"[Re-eval]   {spec.name}: evaluated {idx}/{total_pages} pages", flush=True)
 
         old_metrics = (old_payload or {}).get("metrics", {})
         total_inf_s = float(
@@ -607,6 +610,8 @@ def re_evaluate_run(
                 rec["diff_image_path"] = str(art["png_path"])
                 rec["diff_html_path"] = str(art["html_path"])
                 rec["annotated_image_path"] = str(art["annotated_path"])
+                if idx % 20 == 0 or idx == total_pages:
+                    print(f"[Re-eval]   {spec.name}: rendered {idx}/{total_pages} diff/overlay images", flush=True)
                 if on_progress is not None and (idx % 10 == 0 or idx == total_pages):
                     on_progress({"model_name": spec.name, "stage": "rendering_diffs", "run_id": active_run_id, "completed_pages": idx, "total_pages": total_pages})
             populate_worst_k_images(
