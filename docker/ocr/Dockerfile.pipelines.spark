@@ -27,14 +27,13 @@ RUN echo "Building ocr-pipelines-spark for TARGETARCH=${TARGETARCH:-arm64}" \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# Preserve NGC's custom GB10 (sm_121) PyTorch build during pip installs
 RUN pip install --upgrade pip \
-    && python3 -c "import importlib.metadata as m; pkgs=['torch','torchvision','torchaudio']; lines=[f'{p}=={m.version(p)}' for p in pkgs if p in {d.metadata['Name'].lower() for d in m.distributions()}]; open('/tmp/ngc-constraints.txt','w').write('\n'.join(lines))" \
-    && (pip install -c /tmp/ngc-constraints.txt \
+    && python3 -c "import importlib.metadata as m; pkgs=['torch','torchvision','torchaudio']; lines=[f'{p}=={m.version(p)}' for p in pkgs if p in {d.metadata['Name'].lower() for d in m.distributions()}]; open('/tmp/ngc-constraints.txt','w').write('\n'.join(lines))"
+
+# Layer 1: Core OCR benchmark, UI, Tesseract, and ONNX dependencies
+RUN pip install --constraint "" \
     pytesseract \
-    "git+https://github.com/Remtir/AksonOCR-Lite" \
-    docling \
-    easyocr \
-    "paddleocr>=3.0.0" \
     onnxruntime \
     rapidfuzz \
     pythainlp \
@@ -45,35 +44,26 @@ RUN pip install --upgrade pip \
     uvicorn \
     httpx \
     psutil \
-    pyyaml || pip install \
-    pytesseract \
-    "git+https://github.com/Remtir/AksonOCR-Lite" \
-    docling \
-    easyocr \
-    "paddleocr>=3.0.0" \
-    onnxruntime \
-    rapidfuzz \
-    pythainlp \
-    datasets \
-    "huggingface_hub[cli]>=0.23.0" \
-    Pillow \
-    fastapi \
-    uvicorn \
-    httpx \
-    psutil \
-    pyyaml) \
+    pyyaml \
+    opencv-python-headless
+
+# Layer 2: AksonOCR-Lite
+RUN pip install --constraint "" "git+https://github.com/Remtir/AksonOCR-Lite"
+
+# Layer 3: Docling + EasyOCR (preserve NGC PyTorch via -c /tmp/ngc-constraints.txt)
+RUN (pip install -c /tmp/ngc-constraints.txt docling easyocr || pip install --constraint "" docling easyocr) \
     && rm -f /tmp/ngc-constraints.txt
 
-# Optional DGX Spark GB10 aarch64 Paddle GPU wheel hook:
+# Layer 4: PaddlePaddle + PaddleOCR on aarch64 (uses official CPU index or optional Spark GB10 GPU wheel)
 ARG ENABLE_SPARK_GPU_PADDLE=false
 ARG SPARK_PADDLE_WHEEL_URL=""
-RUN if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ]; then \
-      if [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
-        pip install --force-reinstall "$SPARK_PADDLE_WHEEL_URL"; \
-      else \
-        echo "Skipping aarch64 Spark Paddle wheel on TARGETARCH=${TARGETARCH}" >&2; \
-      fi; \
-    fi
+RUN if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ] && [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
+      pip install --constraint "" "$SPARK_PADDLE_WHEEL_URL"; \
+    else \
+      pip install --constraint "" paddlepaddle || \
+      pip install --constraint "" paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/ || true; \
+    fi \
+    && (pip install --constraint "" "paddleocr>=3.0.0" || pip install --constraint "" --no-deps "paddleocr>=3.0.0")
 
 RUN mkdir -p /tmp/.cache && chmod 1777 /tmp/.cache
 
