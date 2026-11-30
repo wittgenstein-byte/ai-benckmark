@@ -1,0 +1,239 @@
+{
+  "benchmark": {
+    "dataset_id": "narawit16/thai-govern-test-ocr",
+    "only_human_verified": true,
+    "sample_size": 100,
+    "sample_seed": 42,
+    "warmup_pages": 2,
+    "checkpoint_every_n": 20,
+    "request_timeout_s": 300.0,
+    "monitor_interval_s": 0.5,
+    "data_dir": "./ocr_benchmark_data",
+    "output_dir": "./ocr_benchmark_outputs",
+    "save_diff_images": true,
+    "worst_k_images": 10,
+    "auto_git_commit": false,
+    "purge_weights_after_model": true
+  },
+  "models": [
+    {
+      "name": "tesseract5-tha",
+      "display_name": "Tesseract 5 (tha+eng, tessdata_best)",
+      "engine_type": "tesseract",
+      "hf_repo_id": "",
+      "revision": "main",
+      "container_group": "ocr-pipelines",
+      "concurrency": 8,
+      "engine_options": {
+        "lang": "tha+eng",
+        "oem": 1,
+        "psm": 3
+      },
+      "purge_after_run": true
+    },
+    {
+      "name": "akson-ocr-lite",
+      "display_name": "AksonOCR-Lite (Remtir ONNX)",
+      "engine_type": "akson_ocr",
+      "hf_repo_id": "Remtir/AksonOCR-Lite",
+      "revision": "main",
+      "container_group": "ocr-pipelines",
+      "concurrency": 4,
+      "engine_options": {},
+      "purge_after_run": true
+    },
+    {
+      "name": "openthai-ocr-md-2.0",
+      "display_name": "OpenThai OCR Markdown 2.0 (0.63B BF16)",
+      "engine_type": "openthai_md",
+      "hf_repo_id": "iapp/OpenThai2.0-OCR-Markdown",
+      "revision": "v2.0.0",
+      "container_group": "vllm-spark",
+      "base_url": "http://localhost:${VLLM_PORT:-8000}/v1",
+      "api_key": "${VLLM_API_KEY}",
+      "vllm_serve_args": [
+        "--served-model-name",
+        "openthai-ocr-md-2.0",
+        "--trust-remote-code",
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.80",
+        "--max-model-len",
+        "16384"
+      ],
+      "user_prompt": "Convert this Thai government document page into clean Markdown preserving all text, Thai numerals, tables, and reading order.",
+      "temperature": 0.0,
+      "max_tokens": 8192,
+      "concurrency": 8,
+      "extra_body": {},
+      "purge_after_run": true
+    },
+    {
+      "name": "openthai-ocr-md-2.1",
+      "display_name": "OpenThai OCR Markdown 2.1 (0.63B BF16)",
+      "engine_type": "openthai_md",
+      "hf_repo_id": "iapp/OpenThai2.1-OCR-Markdown-20261118",
+      "revision": "main",
+      "container_group": "vllm-spark",
+      "base_url": "http://localhost:${VLLM_PORT:-8000}/v1",
+      "api_key": "${VLLM_API_KEY}",
+      "vllm_serve_args": [
+        "--served-model-name",
+        "openthai-ocr-md-2.1",
+        "--trust-remote-code",
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.80",
+        "--max-model-len",
+        "16384"
+      ],
+      "user_prompt": "Convert this Thai government document page into clean Markdown preserving all text, Thai numerals, tables, and reading order.",
+      "temperature": 0.0,
+      "max_tokens": 8192,
+      "concurrency": 8,
+      "extra_body": {},
+      "purge_after_run": true
+    },
+    {
+      "name": "typhoon-ocr-2",
+      "display_name": "Typhoon OCR 2 (2B BF16)",
+      "engine_type": "vllm_vision",
+      "hf_repo_id": "typhoon-ai/typhoon-ocr2-2b",
+      "revision": "main",
+      "container_group": "vllm-spark",
+      "base_url": "http://localhost:${VLLM_PORT:-8000}/v1",
+      "api_key": "${VLLM_API_KEY}",
+      "vllm_serve_args": [
+        "--served-model-name",
+        "typhoon-ocr-2",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "40960",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--limit-mm-per-prompt",
+        "{\"image\": 1}",
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "user_prompt": "- Extract layout information from the provided PDF image.\n- For each layout element, output its bbox, category, and the text content within the bbox.\n- Bbox format: [x1, y1, x2, y2].\n- Allowed layout categories: ['header', 'title', 'text', 'figure', 'table', 'formula', 'figure_caption', 'table_caption', 'formula_caption', 'figure_footnote', 'table_footnote', 'page_footnote', 'footer'].\n- Text extraction and formatting: 1) For 'figure', the text field must be an empty string.",
+      "temperature": 0.0,
+      "max_tokens": 16384,
+      "concurrency": 8,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "purge_after_run": true
+    },
+    {
+      "name": "qwen36-35b-a3b-vlm",
+      "display_name": "Qwen3.6-35B-A3B VLM (BF16)",
+      "engine_type": "vllm_vision",
+      "hf_repo_id": "Qwen/Qwen3.6-35B-A3B",
+      "revision": "main",
+      "container_group": "vllm-spark",
+      "base_url": "http://localhost:${VLLM_PORT:-8000}/v1",
+      "api_key": "${VLLM_API_KEY}",
+      "vllm_serve_args": [
+        "--served-model-name",
+        "qwen36-35b-a3b-vlm",
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--max-model-len",
+        "32768",
+        "--limit-mm-per-prompt",
+        "{\"image\": 1}",
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, translate, explain, or omit dotted lines, numbers, or headers.",
+      "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim.",
+      "temperature": 0.0,
+      "max_tokens": 8192,
+      "concurrency": 6,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "purge_after_run": true
+    },
+    {
+      "name": "docling-easyocr",
+      "display_name": "Docling + EasyOCR (th+en GPU)",
+      "engine_type": "docling_easyocr",
+      "hf_repo_id": "",
+      "revision": "main",
+      "container_group": "ocr-pipelines",
+      "concurrency": 2,
+      "engine_options": {
+        "lang": ["th", "en"],
+        "use_gpu": true
+      },
+      "purge_after_run": true
+    },
+    {
+      "name": "paddleocr-ppocrv5-thai",
+      "display_name": "PaddleOCR PP-OCRv5 Thai",
+      "engine_type": "paddleocr_v5_thai",
+      "hf_repo_id": "",
+      "revision": "main",
+      "container_group": "ocr-pipelines",
+      "concurrency": 4,
+      "engine_options": {
+        "det_model": "PP-OCRv5_server_det",
+        "rec_model": "th_PP-OCRv5_mobile_rec",
+        "alt_devocr_det_model": "PP-OCRv6_tiny_det",
+        "max_side": 1280,
+        "use_gpu": false,
+        "cpu_threads": 4
+      },
+      "purge_after_run": true
+    },
+    {
+      "name": "openthai2.0-qwen3.8-27b",
+      "display_name": "OpenThai 2.0 Qwen3.8-27B (BF16)",
+      "engine_type": "vllm_vision",
+      "hf_repo_id": "iapp/openthai2.0-qwen3.8-27b",
+      "revision": "main",
+      "container_group": "vllm-spark",
+      "base_url": "http://localhost:${VLLM_PORT:-8000}/v1",
+      "api_key": "${VLLM_API_KEY}",
+      "vllm_serve_args": [
+        "--served-model-name",
+        "openthai2.0-qwen3.8-27b",
+        "--trust-remote-code",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "32768",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--max-num-seqs",
+        "128",
+        "--limit-mm-per-prompt",
+        "{\"image\": 1}",
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, explain, or omit any text.",
+      "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim.",
+      "temperature": 0.0,
+      "max_tokens": 8192,
+      "concurrency": 4,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "purge_after_run": true
+    }
+  ]
+}
