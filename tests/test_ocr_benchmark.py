@@ -1,0 +1,299 @@
+"""Unit and integration tests for the 9-model Thai OCR Benchmark suite."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.request
+from dataclasses import fields
+from pathlib import Path
+
+from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
+from ocr_benchmark.dataset import (
+    is_row_human_verified,
+    prepare_benchmark_dataset,
+    stratified_sample_records,
+)
+from ocr_benchmark.engines import join_reading_order_lines, sort_ocr_boxes_reading_order
+from ocr_benchmark.metrics import (
+    ModelAggregateMetrics,
+    aggregate_model_metrics,
+    char_edit_distance_and_opcodes,
+    evaluate_page,
+)
+from ocr_benchmark.normalize import normalize_thai_ocr_text
+from ocr_benchmark.runner import run_ocr_suite
+from ocr_benchmark.ui.server import BenchmarkUIController, create_stdlib_http_server
+from ocr_benchmark.visualizer import populate_worst_k_images, render_page_diff_artifacts
+
+
+class TestOCRConfig(unittest.TestCase):
+    def test_load_9_models_in_exact_order(self) -> None:
+        os.environ["VLLM_PORT"] = "8123"
+        os.environ["VLLM_API_KEY"] = "test-secret"
+        try:
+            bench_cfg, models = load_ocr_config("configs/ocr_models.json")
+            self.assertEqual(bench_cfg.dataset_id, "narawit16/thai-govern-test-ocr")
+            self.assertTrue(bench_cfg.only_human_verified)
+            self.assertEqual(bench_cfg.sample_size, 100)
+            self.assertEqual(bench_cfg.checkpoint_every_n, 20)
+
+            expected_order = [
+                "tesseract5-tha",
+                "akson-ocr-lite",
+                "openthai-ocr-md-2.0",
+                "openthai-ocr-md-2.1",
+                "typhoon-ocr-2",
+                "qwen36-35b-a3b-vlm",
+                "docling-easyocr",
+                "paddleocr-ppocrv5-thai",
+                "openthai2.0-qwen3.8-27b",
+            ]
+            self.assertEqual(list(models.keys()), expected_order)
+            self.assertEqual(models["typhoon-ocr-2"].base_url, "http://localhost:8123/v1")
+            self.assertEqual(models["typhoon-ocr-2"].api_key, "test-secret")
+        finally:
+            os.environ.pop("VLLM_PORT", None)
+            os.environ.pop("VLLM_API_KEY", None)
+
+    def test_yaml_fallback_loads_sibling_json_when_pyyaml_absent(self) -> None:
+        bench_cfg, models = load_ocr_config("configs/ocr_models.yaml")
+        self.assertEqual(len(models), 9)
+        self.assertEqual(bench_cfg.sample_size, 100)
+
+
+class TestThaiNormalizationAndMetrics(unittest.TestCase):
+    def test_normalize_thai_and_markup(self) -> None:
+        raw = (
+            "<think>reasoning hidden</think>\n"
+            "```markdown\n"
+            "# ประกาศกระทรวง\n"
+            "<table><tr><td>คำ\u200bสั่ง</td><td>ส\u0e4d\u0e32นักงาน</td></tr></table>\n"
+            "```"
+        )
+        cleaned = normalize_thai_ocr_text(raw, strip_markup=True)
+        self.assertEqual(cleaned, "ประกาศกระทรวง คำสั่ง สำนักงาน")
+        self.assertNotIn("reasoning", cleaned)
+        self.assertNotIn("\u200b", cleaned)
+        self.assertIn("สำนักงาน", cleaned)
+
+    def test_metrics_p95_only_and_opcodes(self) -> None:
+        field_names = {f.name for f in fields(ModelAggregateMetrics)}
+        self.assertIn("latency_p95_ms", field_names)
+        self.assertIn("latency_p95_s", field_names)
+        self.assertNotIn("latency_p50_ms", field_names)
+        self.assertNotIn("latency_p90_ms", field_names)
+        self.assertNotIn("latency_p99_ms", field_names)
+        self.assertNotIn("latency_mean_ms", field_names)
+
+        gt = "หนังสือราชการ เลขที่ 123/2569"
+        pred = "หนังสือราชการ เลขที 123/256"
+        edits, dels, ins, subs, opcodes = char_edit_distance_and_opcodes(gt, pred)
+        self.assertEqual(edits, 2)
+        self.assertEqual(dels, 1)
+        self.assertEqual(subs, 1)
+        self.assertEqual(ins, 0)
+        self.assertTrue(any(op[0] == "delete" for op in opcodes))
+
+        p1, _, _, _ = evaluate_page("d1", "cfg", gt, pred, latency_ms=100.0)
+        p2, _, _, _ = evaluate_page("d2", "cfg", gt, gt, latency_ms=200.0)
+        agg = aggregate_model_metrics([p1, p2], total_inference_s=0.3)
+        self.assertAlmostEqual(agg.latency_p95_ms, 195.0, places=1)
+        self.assertGreater(agg.pages_per_day, 0.0)
+
+    def test_reading_order_box_sorting(self) -> None:
+        boxes = [
+            {"text": "บรรทัด2-ขวา", "polygon": [[300, 60], [450, 60], [450, 82], [300, 82]], "score": 0.9},
+            {"text": "บรรทัด1-ขวา", "polygon": [[310, 12], [460, 12], [460, 34], [310, 34]], "score": 0.9},
+            {"text": "บรรทัด2-ซ้าย", "polygon": [[40, 62], [180, 62], [180, 84], [40, 84]], "score": 0.9},
+            {"text": "บรรทัด1-ซ้าย", "polygon": [[40, 10], [180, 10], [180, 32], [40, 32]], "score": 0.9},
+        ]
+        sorted_boxes = sort_ocr_boxes_reading_order(boxes)
+        self.assertEqual(
+            [b["text"] for b in sorted_boxes],
+            ["บรรทัด1-ซ้าย", "บรรทัด1-ขวา", "บรรทัด2-ซ้าย", "บรรทัด2-ขวา"],
+        )
+        joined = join_reading_order_lines(boxes)
+        self.assertEqual(joined, "บรรทัด1-ซ้าย บรรทัด1-ขวา\nบรรทัด2-ซ้าย บรรทัด2-ขวา")
+
+
+class TestStratifiedDatasetSampling(unittest.TestCase):
+    def test_human_verified_filter_and_771_to_100_stratified(self) -> None:
+        self.assertTrue(is_row_human_verified({"human_verified": True}, "cfg"))
+        self.assertFalse(is_row_human_verified({"human_verified": False}, "cfg"))
+        self.assertTrue(is_row_human_verified({}, "human_verified_forms"))
+
+        counts = {"forms": 300, "circulars": 220, "gazettes": 151, "minutes": 100}
+        self.assertEqual(sum(counts.values()), 771)
+
+        records_by_cfg = {
+            cfg: [{"doc_id": f"{cfg}_{i:04d}", "config_name": cfg, "gt": "x"} for i in range(n)]
+            for cfg, n in counts.items()
+        }
+        sample_a = stratified_sample_records(records_by_cfg, sample_size=100, seed=42)
+        sample_b = stratified_sample_records(records_by_cfg, sample_size=100, seed=42)
+        self.assertEqual(len(sample_a), 100)
+        self.assertEqual([r["doc_id"] for r in sample_a], [r["doc_id"] for r in sample_b])
+        for cfg in counts:
+            self.assertGreater(sum(1 for r in sample_a if r["config_name"] == cfg), 0)
+
+
+class TestDiffImagesCheckpointResumePurgeAndUI(unittest.TestCase):
+    def test_diff_png_creation_worst_10_resume_purge_and_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            out_dir = tmp_path / "out"
+
+            bench_cfg = OCRBenchmarkConfig(
+                sample_size=6,
+                warmup_pages=1,
+                checkpoint_every_n=2,
+                data_dir=str(data_dir),
+                output_dir=str(out_dir),
+                save_diff_images=True,
+                worst_k_images=3,
+                auto_git_commit=False,
+                purge_weights_after_model=True,
+            )
+            models = [
+                OCRModelSpec(name="tesseract5-tha", display_name="Tesseract 5", engine_type="mock", concurrency=2),
+                OCRModelSpec(name="typhoon-ocr-2", display_name="Typhoon OCR 2", engine_type="mock", concurrency=2),
+            ]
+
+            # 1. Verify synthetic dataset + standalone diff PNG rendering & worst_10 mkdir
+            samples, _ = prepare_benchmark_dataset(bench_cfg, synthetic_fallback=True, limit=6)
+            self.assertEqual(len(samples), 6)
+
+            run_dir = out_dir / "run_resume_test"
+            pm, gt_n, pred_n, ops = evaluate_page("doc_x", "forms", "ทดสอบข้อความราชการ", "ทดสอบข้อความ", latency_ms=55.0)
+            art = render_page_diff_artifacts(
+                run_dir=run_dir,
+                model_name="tesseract5-tha",
+                sample_index=0,
+                source_image_path=Path(samples[0].image_path),
+                page_metrics=pm,
+                gt_raw="ทดสอบข้อความราชการ",
+                pred_raw="ทดสอบข้อความ",
+                gt_norm=gt_n,
+                pred_norm=pred_n,
+                opcodes=ops,
+                model_p95_ms=55.0,
+            )
+            self.assertTrue(art["all_pages_dir"].is_dir())
+            self.assertTrue(art["worst_dir"].is_dir())
+            self.assertTrue(art["png_path"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(art["html_path"].exists())
+
+            copied = populate_worst_k_images(
+                run_dir,
+                "tesseract5-tha",
+                [{"diff_image_path": str(art["png_path"]), "metrics": {"cer": pm.cer, "char_edits": pm.char_edits}}],
+                k=3,
+            )
+            self.assertEqual(len(copied), 1)
+            self.assertTrue(copied[0].exists())
+
+            # 2. Simulate pause early during run_ocr_suite, then resume same run_id
+            pause_ev = threading.Event()
+            seen_pages: list[int] = []
+
+            def _progress_pause(ev: dict) -> None:
+                if ev.get("stage") == "running" and ev.get("completed_pages", 0) >= 3:
+                    seen_pages.append(int(ev["completed_pages"]))
+                    pause_ev.set()
+
+            asyncio.run(
+                run_ocr_suite(
+                    bench_config=bench_cfg,
+                    models=models,
+                    run_id="run_paused_check",
+                    backend_override="mock",
+                    use_docker=False,
+                    limit=6,
+                    pause_event=pause_ev,
+                    on_progress=_progress_pause,
+                )
+            )
+            self.assertTrue(seen_pages)
+
+            # Resume same run_id to completion
+            resumed = asyncio.run(
+                run_ocr_suite(
+                    bench_config=bench_cfg,
+                    models=models,
+                    run_id="run_paused_check",
+                    backend_override="mock",
+                    use_docker=False,
+                    limit=6,
+                )
+            )
+            self.assertEqual(resumed["models_completed"], 2)
+
+            run_checked_dir = out_dir / "run_paused_check"
+            self.assertTrue((run_checked_dir / "leaderboard.json").exists())
+            self.assertTrue((run_checked_dir / "benchmark_report.md").exists())
+            self.assertTrue((run_checked_dir / "commits_index.json").exists())
+
+            lb = json.loads((run_checked_dir / "leaderboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(lb["latency_metric"], "p95_only")
+            self.assertEqual(len(lb["models"]), 2)
+            for m_res in lb["models"]:
+                self.assertTrue(m_res["metrics"]["weights_purged"])
+                self.assertGreater(m_res["metrics"]["purged_freed_gb"], 0.0)
+                m_slug = m_res["model"]["name"]
+                self.assertFalse((data_dir / "ephemeral_cache" / m_slug).exists())
+                self.assertEqual(len(list((run_checked_dir / "diff_images" / m_slug / "all_pages").glob("*.png"))), 6)
+                self.assertEqual(len(list((run_checked_dir / "diff_images" / m_slug / "worst_10").glob("*.png"))), 3)
+
+            # 3. Verify Web UI HTTP endpoints
+            controller = BenchmarkUIController(
+                bench_config=bench_cfg,
+                models={m.name: m for m in models},
+                default_backend="mock",
+                use_docker=False,
+                initial_run_id="run_paused_check",
+            )
+            server = create_stdlib_http_server(controller, host="127.0.0.1", port=0)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                port = server.server_address[1]
+                base = f"http://127.0.0.1:{port}"
+                html_home = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                self.assertIn("Thai Government OCR Benchmark", html_home)
+
+                status_data = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+                self.assertEqual(status_data["active_run_id"], "run_paused_check")
+
+                lb_api = json.loads(urllib.request.urlopen(f"{base}/api/leaderboard").read().decode("utf-8"))
+                self.assertEqual(len(lb_api["models"]), 2)
+
+                commits_api = json.loads(urllib.request.urlopen(f"{base}/api/commits").read().decode("utf-8"))
+                self.assertEqual(len(commits_api["commits"]), 2)
+
+                pages_api = json.loads(
+                    urllib.request.urlopen(f"{base}/api/pages?model=tesseract5-tha&filter=worst_10").read().decode("utf-8")
+                )
+                self.assertEqual(len(pages_api["pages"]), 6)
+                first_doc = pages_api["pages"][0]["doc_id"]
+
+                diff_api = json.loads(
+                    urllib.request.urlopen(f"{base}/api/pages/{first_doc}/diff?model=tesseract5-tha").read().decode("utf-8")
+                )
+                self.assertIn("spans", diff_api)
+                media_url = diff_api["diff_image_url"]
+                self.assertTrue(media_url.startswith("/api/media/"))
+                png_bytes = urllib.request.urlopen(f"{base}{media_url}").read()
+                self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

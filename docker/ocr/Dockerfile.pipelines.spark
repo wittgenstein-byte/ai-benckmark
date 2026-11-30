@@ -1,0 +1,52 @@
+ARG BASE_PYTORCH_IMAGE=nvcr.io/nvidia/pytorch:25.02-py3
+FROM ${BASE_PYTORCH_IMAGE}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr \
+    tesseract-ocr-tha \
+    tesseract-ocr-eng \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    libraqm0 \
+    fonts-noto-core \
+    fonts-tlwg-loma-otf \
+    git \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade pip && pip install \
+    pytesseract \
+    "git+https://github.com/Remtir/AksonOCR-Lite" \
+    docling \
+    easyocr \
+    "paddleocr>=3.0.0" \
+    onnxruntime \
+    rapidfuzz \
+    pythainlp \
+    datasets \
+    "huggingface_hub[cli]>=0.23.0" \
+    Pillow \
+    fastapi \
+    uvicorn \
+    httpx \
+    psutil \
+    pyyaml
+
+# Optional DGX Spark GB10 aarch64 Paddle GPU wheel hook:
+ARG ENABLE_SPARK_GPU_PADDLE=false
+ARG SPARK_PADDLE_WHEEL_URL=""
+RUN if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ]; then \
+      pip install --force-reinstall "$SPARK_PADDLE_WHEEL_URL"; \
+    fi
+
+WORKDIR /workspace
+COPY . /workspace
+
+EXPOSE 8080
+CMD ["python3", "run_ocr_benchmark.py", "--config", "configs/ocr_models.yaml", "--serve-ui", "--port", "8080"]

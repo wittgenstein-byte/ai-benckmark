@@ -1,0 +1,15 @@
+ARG BASE_VLLM_IMAGE=nvcr.io/nvidia/vllm:latest
+FROM ${BASE_VLLM_IMAGE}
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade pip \
+    && pip install "huggingface_hub[cli]>=0.23.0" Pillow
+
+WORKDIR /workspace
+ENTRYPOINT []

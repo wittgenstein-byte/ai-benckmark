@@ -147,3 +147,35 @@ If accessing from a remote laptop over SSH:
 
 - **Grafana**: `http://localhost:3000` (`admin` / `admin`) → Dashboards → `vLLM Benchmark` → `vLLM RTX 6000 Benchmark & Bottleneck Monitor`
 - **Prometheus Targets**: `http://localhost:9090/targets` (if vLLM runs on another host/port, update `monitoring/prometheus/prometheus.yml`)
+
+### 8. Thai Government OCR Accuracy & Speed Benchmark (`run_ocr_benchmark.py`)
+
+Benchmark 9 Thai OCR & VLM models on [`narawit16/thai-govern-test-ocr`](https://huggingface.co/datasets/narawit16/thai-govern-test-ocr) using **100 stratified `human_verified` pages** (sampled from 771 `human_verified` pages across all configs, `seed=42`) on **NVIDIA DGX Spark (`aarch64` GB10)**:
+
+- **Models**: `tesseract5-tha`, `akson-ocr-lite`, `openthai-ocr-md-2.0`, `openthai-ocr-md-2.1`, `typhoon-ocr-2`, `qwen36-35b-a3b-vlm`, `docling-easyocr`, `paddleocr-ppocrv5-thai`, `openthai2.0-qwen3.8-27b`
+- **Ephemeral Pull → Run → Commit → Purge**: Downloads each model's full checkpoint into `ocr_benchmark_data/ephemeral_cache/`, runs warmup + 100 pages with checkpoints every 20 pages, renders character-highlighted diff PNGs into `ocr_benchmark_outputs/<run_id>/diff_images/<model>/all_pages/` & `worst_10/`, commits summary reports, stops the vLLM container, and deletes weights before the next model.
+- **Metrics**: `CER`, `Char Accuracy (%)`, `Thai WER (PyThaiNLP newmm)`, `Completeness Ratio`, **per-page Latency `p95` (`latency_p95_ms`)**, `TTFT p95`, `Pages/Min`, `Pages/Day`, and GPU/Unified Memory/Power telemetry.
+
+#### Deploy to DGX Spark (`git push` → `git pull`)
+
+1. On your workstation:
+   ```bash
+   git add . && git commit -m "Add 9-model Thai OCR benchmark suite" && git push origin main
+   ```
+2. On DGX Spark (`aarch64`):
+   ```bash
+   git pull origin main
+   chmod +x scripts/ocr/*.sh
+   ./scripts/ocr/setup_dgx_spark.sh
+   ```
+   *(Edit `.env` to set `HF_TOKEN=...` if pulling gated models.)*
+3. From Windows, open the SSH tunnel to Web UI (`http://localhost:8080`):
+   ```powershell
+   .\scripts\ocr\connect_ocr_tunnel.ps1 -Target user@<dgx-spark-ip>
+   ```
+4. Or run all 9 models via CLI on the node (or dry-run locally with `--backend mock`):
+   ```bash
+   ./scripts/ocr/run_all_ephemeral.sh
+   # Local dry-run without GPUs:
+   python run_ocr_benchmark.py --config configs/ocr_models.json --all-models --backend mock --limit 10
+   ```

@@ -10,3 +10,7 @@ venv/
 monitoring/.env
 benchmark_output/
 etl_output/
+ocr_benchmark_data/
+ocr_benchmark_outputs/*/diff_images/
+ocr_benchmark_outputs/*/diff_html/
+ocr_benchmark_outputs/*/models/
