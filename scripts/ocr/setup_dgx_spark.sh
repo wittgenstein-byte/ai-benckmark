@@ -114,8 +114,25 @@ if [[ -z "${CURRENT_VLLM_RUNTIME}" || "${CURRENT_VLLM_RUNTIME}" == nvcr.io/* ]];
   fi
 fi
 
+local_vllm_image_ok() {
+  local img="$1"
+  docker image inspect "${img}" >/dev/null 2>&1 || return 1
+  docker run --rm --gpus all --entrypoint python3 "${img}" -c '
+import re, torch, vllm
+if not torch.cuda.is_available():
+    raise SystemExit(1)
+m = re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", getattr(vllm, "__version__", "0.0.0"))
+ver = tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)
+raise SystemExit(0 if (0, 25, 0) <= ver < (0, 33, 0) else 1)
+' >/dev/null 2>&1
+}
+
 CURRENT_BASE_VLLM="$(get_env_var "BASE_VLLM_IMAGE" || true)"
-if [[ "${CURRENT_BASE_VLLM}" == "nvcr.io/nvidia/vllm:latest" ]]; then
+if [[ "${CURRENT_BASE_VLLM}" == "nvcr.io/nvidia/vllm:latest" || "${CURRENT_BASE_VLLM}" == *:cu130-nightly || "${CURRENT_BASE_VLLM}" == *:nightly || "${CURRENT_BASE_VLLM}" == *:latest ]]; then
+  echo "Clearing stale/floating BASE_VLLM_IMAGE (${CURRENT_BASE_VLLM}) in .env."
+  set_env_var "BASE_VLLM_IMAGE" ""
+elif [[ -n "${CURRENT_BASE_VLLM}" ]] && docker image inspect "${CURRENT_BASE_VLLM}" >/dev/null 2>&1 && ! local_vllm_image_ok "${CURRENT_BASE_VLLM}"; then
+  echo "Clearing incompatible cached BASE_VLLM_IMAGE (${CURRENT_BASE_VLLM}: failed CUDA or vLLM [0.25, 0.33) check)."
   set_env_var "BASE_VLLM_IMAGE" ""
 fi
 CURRENT_BASE_PYTORCH="$(get_env_var "BASE_PYTORCH_IMAGE" || true)"
@@ -199,19 +216,23 @@ resolve_arm64_image() {
   return 1
 }
 
-VLLM_TAG_REGEX='^(vllm/vllm-openai|nvcr\.io/nvidia/vllm|timothystewart6/vllm-gb10):'
 PYTORCH_TAG_REGEX='^nvcr\.io/nvidia/pytorch:2(5\.|6\.0[12])'
 VLLM_CANDIDATES=(
-  "vllm/vllm-openai:cu130-nightly"
+  "vllm/vllm-openai:v0.32.0-cu130"
+  "vllm/vllm-openai:v0.31.0-cu130"
+  "vllm/vllm-openai:v0.30.0-cu130"
+  "vllm/vllm-openai:v0.32.1"
+  "vllm/vllm-openai:v0.32.0"
+  "vllm/vllm-openai:v0.32.0-aarch64"
+  "vllm/vllm-openai:v0.31.0"
+  "vllm/vllm-openai:v0.31.0-aarch64"
+  "vllm/vllm-openai:v0.30.0"
+  "vllm/vllm-openai:v0.30.0-aarch64"
+  "vllm/vllm-openai:v0.29.0"
+  "vllm/vllm-openai:v0.28.0"
+  "vllm/vllm-openai:v0.27.0"
+  "vllm/vllm-openai:v0.26.0"
   "nvcr.io/nvidia/vllm:26.01-py3"
-  "nvcr.io/nvidia/vllm:25.12.post1-py3"
-  "nvcr.io/nvidia/vllm:25.12-py3"
-  "nvcr.io/nvidia/vllm:25.11-py3"
-  "nvcr.io/nvidia/vllm:25.10-py3"
-  "nvcr.io/nvidia/vllm:25.09-py3"
-  "timothystewart6/vllm-gb10:latest"
-  "vllm/vllm-openai:latest"
-  "vllm/vllm-openai:nightly"
 )
 PYTORCH_CANDIDATES=(
   "nvcr.io/nvidia/pytorch:26.01-py3"
@@ -222,20 +243,7 @@ PYTORCH_CANDIDATES=(
   "python:3.12-bookworm"
 )
 if (( DRIVER_MAJOR > 0 && DRIVER_MAJOR < 595 )); then
-  VLLM_TAG_REGEX='^(vllm/vllm-openai:(cu130-nightly|latest|nightly)|nvcr\.io/nvidia/vllm:2(5\.|6\.01)|timothystewart6/vllm-gb10:)'
   PYTORCH_TAG_REGEX='^nvcr\.io/nvidia/pytorch:2(5\.|6\.01)'
-  VLLM_CANDIDATES=(
-    "vllm/vllm-openai:cu130-nightly"
-    "nvcr.io/nvidia/vllm:25.12.post1-py3"
-    "nvcr.io/nvidia/vllm:25.12-py3"
-    "nvcr.io/nvidia/vllm:26.01-py3"
-    "nvcr.io/nvidia/vllm:25.11-py3"
-    "nvcr.io/nvidia/vllm:25.10-py3"
-    "nvcr.io/nvidia/vllm:25.09-py3"
-    "timothystewart6/vllm-gb10:latest"
-    "vllm/vllm-openai:latest"
-    "vllm/vllm-openai:nightly"
-  )
   PYTORCH_CANDIDATES=(
     "nvcr.io/nvidia/pytorch:25.12-py3"
     "nvcr.io/nvidia/pytorch:26.01-py3"
@@ -246,14 +254,36 @@ if (( DRIVER_MAJOR > 0 && DRIVER_MAJOR < 595 )); then
   )
 fi
 
+add_vllm_candidate() {
+  local cand="$1"
+  [[ -z "${cand}" ]] && return 0
+  local existing
+  for existing in "${VLLM_BUILD_LIST[@]:-}"; do
+    [[ "${existing}" == "${cand}" ]] && return 0
+  done
+  if image_supports_arch "${cand}" "${WANT_ARCH}"; then
+    VLLM_BUILD_LIST+=("${cand}")
+  fi
+}
+
 echo "Resolving compatible ${DOCKER_PLATFORM} base images..."
-if ! RESOLVED_VLLM_BASE="$(resolve_arm64_image \
-  "BASE_VLLM_IMAGE" \
-  "${BASE_VLLM_IMAGE:-}" \
-  "${VLLM_TAG_REGEX}" \
-  "${VLLM_CANDIDATES[@]}")"; then
-  echo "ERROR: Could not find a ${DOCKER_PLATFORM} vLLM base image." >&2
-  echo "Hint: If using NVIDIA NGC, verify network/login ('docker login nvcr.io') or set BASE_VLLM_IMAGE=<valid_tag> in ${ENV_FILE}." >&2
+VLLM_BUILD_LIST=()
+if [[ -n "${BASE_VLLM_IMAGE:-}" && "${BASE_VLLM_IMAGE}" != "nvcr.io/nvidia/vllm:latest" ]]; then
+  add_vllm_candidate "${BASE_VLLM_IMAGE}"
+fi
+while IFS= read -r local_img; do
+  [[ -z "${local_img}" || "${local_img}" == *":<none>" ]] && continue
+  if local_vllm_image_ok "${local_img}"; then
+    add_vllm_candidate "${local_img}"
+  fi
+done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^vllm/vllm-openai:v0\.(2[6-9]|3[0-2])' || true)
+for cand in "${VLLM_CANDIDATES[@]}"; do
+  add_vllm_candidate "${cand}"
+done
+
+if (( ${#VLLM_BUILD_LIST[@]} == 0 )); then
+  echo "ERROR: Could not find any ${DOCKER_PLATFORM} vLLM base image candidate." >&2
+  echo "Hint: Set BASE_VLLM_IMAGE=vllm/vllm-openai:v0.32.0 (or :v0.31.0 / :v0.30.0) in ${ENV_FILE}." >&2
   exit 1
 fi
 
@@ -268,12 +298,11 @@ if ! RESOLVED_PYTORCH_BASE="$(resolve_arm64_image \
 fi
 
 set_env_var "DOCKER_PLATFORM" "${DOCKER_PLATFORM}"
-set_env_var "BASE_VLLM_IMAGE" "${RESOLVED_VLLM_BASE}"
 set_env_var "BASE_PYTORCH_IMAGE" "${RESOLVED_PYTORCH_BASE}"
 set_env_var "VLLM_DOCKER_IMAGE" "ocr-vllm-spark:latest"
 chmod 600 "${ENV_FILE}"
 
-echo "  BASE_VLLM_IMAGE    = ${RESOLVED_VLLM_BASE}"
+echo "  vLLM candidates    = ${VLLM_BUILD_LIST[*]}"
 echo "  BASE_PYTORCH_IMAGE = ${RESOLVED_PYTORCH_BASE}"
 echo "  VLLM_DOCKER_IMAGE  = ocr-vllm-spark:latest"
 
@@ -281,18 +310,33 @@ mkdir -p ocr_benchmark_data ocr_benchmark_outputs
 
 echo ""
 echo "=== [3/5] Building DGX Spark (${DOCKER_PLATFORM}) Docker Images ==="
-DOCKER_BUILDKIT=1 docker build \
-  --platform "${DOCKER_PLATFORM}" \
-  -f docker/ocr/Dockerfile.vllm.spark \
-  --build-arg "BASE_VLLM_IMAGE=${RESOLVED_VLLM_BASE}" \
-  -t ocr-vllm-spark:latest .
+RESOLVED_VLLM_BASE=""
+for cand in "${VLLM_BUILD_LIST[@]}"; do
+  echo "Attempting ocr-vllm-spark:latest build with BASE_VLLM_IMAGE=${cand}..."
+  if ! DOCKER_BUILDKIT=1 docker build \
+    --platform "${DOCKER_PLATFORM}" \
+    -f docker/ocr/Dockerfile.vllm.spark \
+    --build-arg "BASE_VLLM_IMAGE=${cand}" \
+    -t ocr-vllm-spark:latest .; then
+    echo "WARNING: Build failed with BASE_VLLM_IMAGE=${cand}; trying next candidate..." >&2
+    continue
+  fi
+  echo "Verifying CUDA and runtime versions inside ocr-vllm-spark:latest..."
+  if docker run --rm --gpus all ocr-vllm-spark:latest python3 -c "import re, torch, vllm, transformers, huggingface_hub; print('vLLM:', vllm.__version__, 'transformers:', transformers.__version__, 'hf_hub:', huggingface_hub.__version__, 'CUDA:', torch.cuda.is_available()); assert torch.cuda.is_available(); mv=tuple(int(x or 0) for x in re.match(r'^v?(\d+)\.(\d+)(?:\.(\d+))?', vllm.__version__).groups()); assert (0,25,0)<=mv<(0,33,0)"; then
+    RESOLVED_VLLM_BASE="${cand}"
+    break
+  fi
+  echo "WARNING: Candidate ${cand} failed runtime CUDA/version verification; trying next candidate..." >&2
+done
 
-echo "Verifying CUDA availability inside ocr-vllm-spark:latest..."
-if ! docker run --rm --gpus all ocr-vllm-spark:latest python3 -c "import torch, vllm; print('vLLM:', vllm.__version__, 'CUDA available:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA is NOT available inside vLLM container (check host NVIDIA driver vs base CUDA image)'"; then
-  echo "ERROR: ocr-vllm-spark:latest cannot access GPU CUDA on this host driver." >&2
-  echo "Hint: Try setting BASE_VLLM_IMAGE=vllm/vllm-openai:cu130-nightly or nvcr.io/nvidia/vllm:25.12-py3 in ${ENV_FILE} and re-run." >&2
+if [[ -z "${RESOLVED_VLLM_BASE}" ]]; then
+  echo "ERROR: No vLLM base image succeeded CUDA + vLLM [0.25, 0.33) + transformers>=5.14.1 verification on Driver ${DRIVER_MAJOR}." >&2
+  echo "Hint: Set BASE_VLLM_IMAGE=<valid_tag> in ${ENV_FILE} and re-run." >&2
   exit 1
 fi
+set_env_var "BASE_VLLM_IMAGE" "${RESOLVED_VLLM_BASE}"
+chmod 600 "${ENV_FILE}"
+echo "  Verified BASE_VLLM_IMAGE = ${RESOLVED_VLLM_BASE}"
 
 DOCKER_BUILDKIT=1 docker build \
   --platform "${DOCKER_PLATFORM}" \

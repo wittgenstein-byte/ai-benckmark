@@ -528,6 +528,73 @@ class TestSecurityHardening(unittest.TestCase):
                 self.assertEqual(spec.hf_repo_id, "Qwen/Qwen3.6-35B-A3B")
                 self.assertEqual(spec.vllm_serve_args[spec.vllm_serve_args.index("--dtype") + 1], "bfloat16")
 
+    def test_preflight_rejects_outdated_vllm_for_openthai_md_and_qwen38(self) -> None:
+        from ocr_benchmark.preflight import _parse_version_tuple, run_preflight_checks
+
+        self.assertEqual(_parse_version_tuple("0.19.2rc1.dev134+gfe9c3d6c5.cu130"), (0, 19, 2))
+        self.assertEqual(_parse_version_tuple("v0.32.0"), (0, 32, 0))
+        self.assertIsNone(_parse_version_tuple("unknown"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bench_cfg = OCRBenchmarkConfig(
+                data_dir=str(tmp_path / "data"),
+                output_dir=str(tmp_path / "out"),
+            )
+            openthai_md = OCRModelSpec(
+                name="openthai-ocr-md-2.0",
+                display_name="OpenThai OCR MD 2.0",
+                engine_type="openthai_md",
+                hf_repo_id="iapp/OpenThai2.0-OCR-Markdown",
+                container_group="vllm-spark",
+            )
+            qwen38 = OCRModelSpec(
+                name="openthai2.0-qwen3.8-27b",
+                display_name="OpenThai 2.0 Qwen3.8-27B (BF16)",
+                engine_type="vllm_vision",
+                hf_repo_id="iapp/openthai2.0-qwen3.8-27b",
+                container_group="vllm-spark",
+                engine_options={"min_free_mem_gb_for_bf16": 60},
+            )
+
+            outdated_probe = {
+                "ok": True,
+                "cuda_available": True,
+                "device_count": 1,
+                "vllm_version": "0.19.2rc1.dev134+gfe9c3d6c5.cu130",
+                "transformers_version": "5.6.0",
+                "huggingface_hub_version": "1.11.0",
+                "detail": "vLLM 0.19.2rc1 CUDA OK",
+            }
+            with (
+                patch("ocr_benchmark.preflight._read_linux_available_memory_gb", return_value=90.0),
+                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value=outdated_probe),
+                patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
+            ):
+                bad_report = run_preflight_checks(bench_cfg, [openthai_md, qwen38], use_docker=True)
+                self.assertFalse(bad_report["ok"])
+                self.assertFalse(bad_report["models"][0]["ok"])
+                self.assertFalse(bad_report["models"][1]["ok"])
+
+            valid_probe = {
+                "ok": True,
+                "cuda_available": True,
+                "device_count": 1,
+                "vllm_version": "0.32.0",
+                "transformers_version": "5.19.0",
+                "huggingface_hub_version": "1.25.0",
+                "detail": "vLLM 0.32.0 CUDA OK",
+            }
+            with (
+                patch("ocr_benchmark.preflight._read_linux_available_memory_gb", return_value=90.0),
+                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value=valid_probe),
+                patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
+            ):
+                ok_report = run_preflight_checks(bench_cfg, [openthai_md, qwen38], use_docker=True)
+                self.assertTrue(ok_report["ok"])
+                self.assertTrue(ok_report["models"][0]["ok"])
+                self.assertTrue(ok_report["models"][1]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

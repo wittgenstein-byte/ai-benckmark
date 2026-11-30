@@ -124,6 +124,7 @@ models:
       - '{"image": 1}'
       - "--default-chat-template-kwargs"
       - '{"enable_thinking": false}'
+      - "--enforce-eager"
     user_prompt: |-
       - Extract layout information from the provided PDF image.
       - For each layout element, output its bbox, category, and the text content within the bbox.

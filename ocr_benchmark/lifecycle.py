@@ -381,9 +381,11 @@ class DockerModelOrchestrator:
         if spec.engine_type == "openthai_md":
             args_str = " ".join(shlex.quote(a) for a in effective_args)
             inner_cmd = (
-                "pip install --user --no-deps --no-build-isolation /models/model >/tmp/openthai_patch.log 2>&1 "
-                "|| pip install --user --no-deps /models/model >>/tmp/openthai_patch.log 2>&1 || true; "
-                "export PYTHONPATH=/models/model:/tmp/pyuser/lib/python3.12/site-packages:${PYTHONPATH:-}; "
+                "if ! pip install --user --no-deps --no-build-isolation /models/model >/tmp/openthai_patch.log 2>&1; then "
+                "pip install --user --no-deps /models/model >>/tmp/openthai_patch.log 2>&1 || cat /tmp/openthai_patch.log >&2; "
+                "fi; "
+                "USER_SITE=$(python3 -c 'import site; print(site.getusersitepackages())' 2>/dev/null || echo /tmp/pyuser/lib/python3.12/site-packages); "
+                "export PYTHONPATH=/models/model:${USER_SITE}:${PYTHONPATH:-}; "
                 f"exec vllm serve {shlex.quote(serve_target)} {args_str}"
             )
             cmd.extend([self.vllm_image, "bash", "-lc", inner_cmd])

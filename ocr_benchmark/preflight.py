@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.error
@@ -87,6 +88,45 @@ def _probe_local_engine(engine_type: str) -> dict[str, Any]:
     return {"ok": True, "detail": f"{engine_type} ready"}
 
 
+def _parse_version_tuple(ver_str: str) -> tuple[int, int, int] | None:
+    """Parse major.minor.patch tuple from version strings like '0.32.0rc1+cu130'."""
+    m = re.match(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?", str(ver_str or ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def _check_model_vllm_runtime(spec: OCRModelSpec, docker_check: dict[str, Any]) -> tuple[bool, str]:
+    """Validate that the detected vLLM/transformers/huggingface-hub versions match the model's requirements."""
+    if not docker_check.get("ok") or docker_check.get("skipped"):
+        return bool(docker_check.get("ok")), str(docker_check.get("detail", ""))
+
+    vllm_raw = str(docker_check.get("vllm_version", ""))
+    tf_raw = str(docker_check.get("transformers_version", ""))
+    hf_raw = str(docker_check.get("huggingface_hub_version", ""))
+    vllm_ver = _parse_version_tuple(vllm_raw)
+    tf_ver = _parse_version_tuple(tf_raw)
+    hf_ver = _parse_version_tuple(hf_raw)
+
+    if vllm_ver is not None:
+        if spec.engine_type == "openthai_md":
+            issues: list[str] = []
+            if not ((0, 25, 0) <= vllm_ver < (0, 33, 0)):
+                issues.append(f"vllm=={vllm_raw} (requires >=0.25.0,<0.33)")
+            if tf_ver is not None and not ((5, 14, 1) <= tf_ver < (5, 20, 0)):
+                issues.append(f"transformers=={tf_raw} (requires >=5.14.1,<5.20)")
+            if hf_ver is not None and not ((1, 24, 0) <= hf_ver < (2, 0, 0)):
+                issues.append(f"huggingface-hub=={hf_raw} (requires >=1.24.0,<2)")
+            if issues:
+                return False, "Unsupported Nemotron/OpenThai-MD runtime: " + "; ".join(issues)
+        elif spec.name == "openthai2.0-qwen3.8-27b" and vllm_ver < (0, 26, 0):
+            return False, f"vLLM {vllm_raw} < 0.26.0 required for Qwen3.8"
+        elif spec.name == "qwen36-35b-a3b-vlm" and vllm_ver < (0, 17, 0):
+            return False, f"vLLM {vllm_raw} < 0.17.0 required for Qwen3.6"
+
+    return True, str(docker_check.get("detail", ""))
+
+
 def _probe_vllm_docker_cuda(vllm_image: str) -> dict[str, Any]:
     """Verify Docker daemon access, built vLLM Spark image, and GPU CUDA visibility inside it."""
     if not shutil.which("docker"):
@@ -111,10 +151,12 @@ def _probe_vllm_docker_cuda(vllm_image: str) -> dict[str, Any]:
         "python3",
         "-c",
         (
-            "import json, torch, vllm; "
+            "import huggingface_hub, json, torch, transformers, vllm; "
             "print(json.dumps({'cuda': bool(torch.cuda.is_available()), "
             "'device_count': int(torch.cuda.device_count()) if torch.cuda.is_available() else 0, "
-            "'vllm': str(getattr(vllm, '__version__', 'unknown'))}))"
+            "'vllm': str(getattr(vllm, '__version__', 'unknown')), "
+            "'transformers': str(getattr(transformers, '__version__', 'unknown')), "
+            "'huggingface_hub': str(getattr(huggingface_hub, '__version__', 'unknown'))}))"
         ),
     ]
     try:
@@ -125,15 +167,20 @@ def _probe_vllm_docker_cuda(vllm_image: str) -> dict[str, Any]:
         last_line = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "{}"
         info = json.loads(last_line)
         cuda_ok = bool(info.get("cuda"))
+        vllm_v = str(info.get("vllm", "unknown"))
+        tf_v = str(info.get("transformers", "unknown"))
+        hf_v = str(info.get("huggingface_hub", "unknown"))
         return {
             "ok": cuda_ok,
             "cuda_available": cuda_ok,
             "device_count": info.get("device_count", 0),
-            "vllm_version": info.get("vllm", "unknown"),
+            "vllm_version": vllm_v,
+            "transformers_version": tf_v,
+            "huggingface_hub_version": hf_v,
             "detail": (
-                f"vLLM {info.get('vllm')} CUDA OK (gpus={info.get('device_count')})"
+                f"vLLM {vllm_v}, transformers {tf_v}, hf_hub {hf_v} CUDA OK (gpus={info.get('device_count')})"
                 if cuda_ok
-                else f"vLLM {info.get('vllm')} has torch.cuda.is_available()==False (check host NVIDIA driver vs base image)"
+                else f"vLLM {vllm_v} has torch.cuda.is_available()==False (check host NVIDIA driver vs base image)"
             ),
         }
     except Exception as exc:
@@ -185,7 +232,8 @@ def run_preflight_checks(
                 )
 
         if spec.container_group == "vllm-spark":
-            engine_probe = dict(docker_check)
+            eng_ok, eng_detail = _check_model_vllm_runtime(spec, docker_check)
+            engine_probe = {"ok": eng_ok, "detail": eng_detail}
         else:
             engine_probe = _probe_local_engine(spec.engine_type)
 

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG BASE_VLLM_IMAGE=nvcr.io/nvidia/vllm:26.01-py3
+ARG BASE_VLLM_IMAGE=vllm/vllm-openai:v0.32.0
 FROM ${BASE_VLLM_IMAGE}
 
 ARG TARGETARCH
@@ -22,8 +22,19 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --upgrade pip \
-    && pip install "huggingface_hub[cli]>=0.23.0" Pillow
+RUN set -eux; \
+    export PIP_CONSTRAINT=/dev/null; \
+    pip install --upgrade pip; \
+    if python3 -c 'import re, sys, vllm; m=re.match(r"^v?(\d+)\.(\d+)\.(\d+)", getattr(vllm, "__version__", "0.0.0")); ver=tuple(int(x) for x in m.groups()) if m else (0,0,0); print("Base vllm:", vllm.__version__, ver); sys.exit(0 if (0, 25, 0) <= ver < (0, 33, 0) else 1)'; then \
+      python3 -c 'import importlib.metadata as md; pkgs=[d.metadata.get("Name","") + "==" + d.version for d in md.distributions() if d.metadata.get("Name","").lower() in ("torch","torchvision","torchaudio")]; print("\n".join(pkgs))' > /tmp/torch-pin.txt; \
+      pip install --upgrade -c /tmp/torch-pin.txt "transformers>=5.14.1,<5.20" "huggingface-hub[cli]>=1.24.0,<2" Pillow; \
+      rm -f /tmp/torch-pin.txt; \
+    else \
+      (command -v uv >/dev/null 2>&1 || pip install uv); \
+      (uv pip install --system "vllm>=0.25.0,<0.33" --torch-backend=cu130 || pip install --upgrade --extra-index-url https://download.pytorch.org/whl/cu130 "vllm>=0.25.0,<0.33"); \
+      pip install --upgrade "transformers>=5.14.1,<5.20" "huggingface-hub[cli]>=1.24.0,<2" Pillow; \
+    fi; \
+    python3 -c 'import re, vllm, transformers, huggingface_hub; parse=lambda s: tuple(int(x or 0) for x in re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", s).groups()); vv, tv, hv = parse(vllm.__version__), parse(transformers.__version__), parse(huggingface_hub.__version__); print(f"Verified runtime: vllm={vllm.__version__} transformers={transformers.__version__} huggingface_hub={huggingface_hub.__version__}"); assert (0,25,0)<=vv<(0,33,0), f"Unsupported vllm: {vllm.__version__}"; assert (5,14,1)<=tv<(5,20,0), f"Unsupported transformers: {transformers.__version__}"; assert (1,24,0)<=hv<(2,0,0), f"Unsupported huggingface_hub: {huggingface_hub.__version__}"'
 
 WORKDIR /workspace
 ENTRYPOINT []

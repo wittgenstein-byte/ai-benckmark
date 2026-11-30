@@ -134,7 +134,8 @@
         "--limit-mm-per-prompt",
         "{\"image\": 1}",
         "--default-chat-template-kwargs",
-        "{\"enable_thinking\": false}"
+        "{\"enable_thinking\": false}",
+        "--enforce-eager"
       ],
       "user_prompt": "- Extract layout information from the provided PDF image.\n- For each layout element, output its bbox, category, and the text content within the bbox.\n- Bbox format: [x1, y1, x2, y2].\n- Allowed layout categories: ['header', 'title', 'text', 'figure', 'table', 'formula', 'figure_caption', 'table_caption', 'formula_caption', 'figure_footnote', 'table_footnote', 'page_footnote', 'footer'].\n- Text extraction and formatting: 1) For 'figure', the text field must be an empty string.",
       "temperature": 0.0,
