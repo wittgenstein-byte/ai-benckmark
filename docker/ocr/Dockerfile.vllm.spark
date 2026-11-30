@@ -3,7 +3,10 @@ ARG BASE_VLLM_IMAGE=nvcr.io/nvidia/vllm:26.01-py3
 FROM ${BASE_VLLM_IMAGE}
 
 ARG TARGETARCH
-ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TORCH_CUDA_ARCH_LIST="12.1" \
+    CMAKE_CUDA_ARCHITECTURES="121"
 
 # Never bake secrets via ARG/ENV. If a build step ever needs HF_TOKEN, use BuildKit secret mount:
 # RUN --mount=type=secret,id=hf_token ...

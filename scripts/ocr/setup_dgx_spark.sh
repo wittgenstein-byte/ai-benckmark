@@ -184,7 +184,7 @@ echo "Resolving compatible ${DOCKER_PLATFORM} base images..."
 if ! RESOLVED_VLLM_BASE="$(resolve_arm64_image \
   "BASE_VLLM_IMAGE" \
   "${BASE_VLLM_IMAGE:-}" \
-  '^(nvcr\.io/nvidia/vllm|vllm/vllm-openai):' \
+  '^(nvcr\.io/nvidia/vllm|timothystewart6/vllm-gb10|vllm/vllm-openai):' \
   "nvcr.io/nvidia/vllm:26.03-py3" \
   "nvcr.io/nvidia/vllm:26.02-py3" \
   "nvcr.io/nvidia/vllm:26.01-py3" \
@@ -193,6 +193,7 @@ if ! RESOLVED_VLLM_BASE="$(resolve_arm64_image \
   "nvcr.io/nvidia/vllm:25.11-py3" \
   "nvcr.io/nvidia/vllm:25.10-py3" \
   "nvcr.io/nvidia/vllm:25.09-py3" \
+  "timothystewart6/vllm-gb10:latest" \
   "vllm/vllm-openai:latest" \
   "vllm/vllm-openai:nightly")"; then
   echo "ERROR: Could not find a ${DOCKER_PLATFORM} vLLM base image." >&2
