@@ -133,13 +133,18 @@ class BenchmarkUIController:
             m_name = event.get("model_name")
             if m_name and m_name in self._model_states:
                 st = self._model_states[m_name]
-                st["stage"] = event.get("stage", st["stage"])
+                stage = event.get("stage", st["stage"])
+                st["stage"] = stage
                 if "completed_pages" in event:
                     st["completed_pages"] = int(event["completed_pages"])
                 if "total_pages" in event:
                     st["total_pages"] = int(event["total_pages"])
                 if "metrics" in event:
                     st["metrics"] = event["metrics"]
+                if "error" in event:
+                    st["error"] = str(event["error"])
+                elif stage in {"queued", "pulling", "loading_container", "running"}:
+                    st["error"] = None
 
     def _host_telemetry(self) -> dict[str, Any]:
         sample = self._sys_monitor._collect_once()

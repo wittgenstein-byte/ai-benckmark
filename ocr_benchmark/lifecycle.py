@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import time
@@ -139,6 +140,85 @@ def pull_model_weights(
     )
 
 
+def _detect_workspace_host_root() -> str:
+    """Resolve host path corresponding to `/workspace` when running inside a container."""
+    env_root = os.environ.get("HOST_REPO_ROOT", "").strip()
+    if env_root:
+        return env_root
+    if not Path("/workspace").exists() or not shutil.which("docker"):
+        return ""
+    for cid in (os.environ.get("HOSTNAME", "").strip(), "ocr-benchmark-ui"):
+        if not cid:
+            continue
+        try:
+            proc = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    cid,
+                    "--format",
+                    '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            continue
+    return ""
+
+
+def _read_linux_available_memory_ratio() -> float | None:
+    """Return MemAvailable / MemTotal from /proc/meminfo when available."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return None
+    try:
+        vals: dict[str, int] = {}
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            parts = v.strip().split()
+            if parts and parts[0].isdigit():
+                vals[k] = int(parts[0])
+        total_kb = vals.get("MemTotal", 0)
+        avail_kb = vals.get("MemAvailable", vals.get("MemFree", 0))
+        if total_kb > 0:
+            return max(0.0, min(1.0, avail_kb / total_kb))
+    except Exception:
+        return None
+    return None
+
+
+def _clamp_vllm_args_to_available_memory(
+    args: list[str],
+    avail_ratio: float | None = None,
+) -> list[str]:
+    """Clamp `--gpu-memory-utilization` below currently free unified memory on shared nodes."""
+    ratio = avail_ratio if avail_ratio is not None else _read_linux_available_memory_ratio()
+    if ratio is None:
+        return list(args)
+    safe_cap = round(max(0.15, min(0.88, ratio * 0.82)), 2)
+    out = list(args)
+    for idx, tok in enumerate(out):
+        if tok == "--gpu-memory-utilization" and idx + 1 < len(out):
+            try:
+                requested = float(out[idx + 1])
+            except ValueError:
+                continue
+            if requested > safe_cap:
+                print(
+                    f"[vLLM] Clamping --gpu-memory-utilization from {requested:.2f} -> {safe_cap:.2f} "
+                    f"(host MemAvailable={ratio * 100:.1f}%)"
+                )
+                out[idx + 1] = f"{safe_cap:.2f}"
+    return out
+
+
 class DockerModelOrchestrator:
     """Start/stop ephemeral vLLM Docker containers on DGX Spark to release 100% Unified Memory."""
 
@@ -156,6 +236,42 @@ class DockerModelOrchestrator:
         if not shutil.which("docker"):
             return
         subprocess.run(["docker", "rm", "-f", self.container_name], capture_output=True, check=False)
+
+    def get_container_logs(self, tail: int = 80) -> str:
+        """Fetch recent stdout/stderr logs from the managed vLLM container."""
+        try:
+            proc = subprocess.run(
+                ["docker", "logs", "--tail", str(tail), self.container_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+            return combined
+        except Exception:
+            return ""
+
+    def is_container_running(self) -> bool | None:
+        """Return True if running, False if exited/missing, None if status cannot be determined."""
+        try:
+            proc = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", self.container_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False if proc.stderr.strip() else None
+            val = proc.stdout.strip().lower()
+            if val == "true":
+                return True
+            if val == "false":
+                return False
+        except Exception:
+            return None
+        return None
 
     def start_vllm_for_model(
         self,
@@ -180,7 +296,7 @@ class DockerModelOrchestrator:
         spec.api_key = api_key
 
         docker_network = os.environ.get("OCR_DOCKER_NETWORK", "").strip()
-        host_repo_root = os.environ.get("HOST_REPO_ROOT", "").strip()
+        host_repo_root = _detect_workspace_host_root()
         resolved_cache = cache_dir.resolve()
         mount_cache_src = str(resolved_cache)
         if host_repo_root:
@@ -191,11 +307,12 @@ class DockerModelOrchestrator:
             except ValueError:
                 pass
 
+        effective_args = _clamp_vllm_args_to_available_memory(list(spec.vllm_serve_args))
+
         cmd = [
             "docker",
             "run",
             "-d",
-            "--rm",
             "--name",
             self.container_name,
             "--gpus",
@@ -224,6 +341,8 @@ class DockerModelOrchestrator:
             "-e",
             "LOGNAME=ocr",
             "-e",
+            "PYTHONUSERBASE=/tmp/pyuser",
+            "-e",
             "XDG_CACHE_HOME=/tmp/.cache",
             "-e",
             "TRITON_CACHE_DIR=/tmp/triton",
@@ -238,7 +357,18 @@ class DockerModelOrchestrator:
             cmd.extend(["-e", f"VLLM_API_KEY={api_key}"])
         if self.hf_token:
             cmd.extend(["-e", f"HF_TOKEN={self.hf_token}"])
-        cmd.extend([self.vllm_image, "vllm", "serve", serve_target, *spec.vllm_serve_args])
+
+        if spec.engine_type == "openthai_md":
+            args_str = " ".join(shlex.quote(a) for a in effective_args)
+            inner_cmd = (
+                "pip install --user --no-deps --no-build-isolation /models/model >/tmp/openthai_patch.log 2>&1 "
+                "|| pip install --user --no-deps /models/model >>/tmp/openthai_patch.log 2>&1 || true; "
+                "export PYTHONPATH=/models/model:/tmp/pyuser/lib/python3.12/site-packages:${PYTHONPATH:-}; "
+                f"exec vllm serve {shlex.quote(serve_target)} {args_str}"
+            )
+            cmd.extend([self.vllm_image, "bash", "-lc", inner_cmd])
+        else:
+            cmd.extend([self.vllm_image, "vllm", "serve", serve_target, *effective_args])
 
         start_t = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -257,10 +387,19 @@ class DockerModelOrchestrator:
                         return time.perf_counter() - start_t
             except Exception:
                 pass
+            if self.is_container_running() is False:
+                logs = self.get_container_logs(80)
+                self.stop_container()
+                raise RuntimeError(
+                    f"vLLM container for '{spec.name}' exited early during startup:\n{logs[-1500:]}"
+                )
             time.sleep(2.0)
 
+        logs = self.get_container_logs(80)
         self.stop_container()
-        raise TimeoutError(f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s")
+        raise TimeoutError(
+            f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s\n{logs[-1500:]}"
+        )
 
 
 def purge_model_weights(cache_dir: Path) -> tuple[float, bool]:

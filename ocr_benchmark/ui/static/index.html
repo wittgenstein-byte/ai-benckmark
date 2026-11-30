@@ -111,8 +111,9 @@
     border: 1px solid var(--border);
   }
   .stage-purged, .stage-completed { color: var(--green); border-color: var(--green); }
-  .stage-running, .stage-pulling, .stage-warmup, .stage-rendering_diffs { color: var(--accent); border-color: var(--accent); }
+  .stage-running, .stage-pulling, .stage-loading_container, .stage-warmup, .stage-rendering_diffs, .stage-committing { color: var(--accent); border-color: var(--accent); }
   .stage-paused { color: var(--amber); border-color: var(--amber); }
+  .stage-failed { color: var(--red); border-color: var(--red); }
   .progress-bar {
     height: 8px;
     background: var(--panel2);
@@ -391,6 +392,7 @@ async function refreshStatus() {
         <span>${m.container_group}</span>
       </div>
       <div style="margin-top:6px;font-size:0.8rem;color:var(--muted);">${met}</div>
+      ${m.error ? `<div style="margin-top:6px;font-size:0.78rem;color:var(--red);word-break:break-word;">${escapeHtml(m.error).slice(0, 260)}</div>` : ''}
     `;
     grid.appendChild(card);
   }

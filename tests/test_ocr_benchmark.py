@@ -416,6 +416,51 @@ class TestSecurityHardening(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_nemotron_cleanup_memory_clamp_and_fault_isolation(self) -> None:
+        from ocr_benchmark.engines import _clean_nemotron_markdown
+        from ocr_benchmark.lifecycle import _clamp_vllm_args_to_available_memory
+
+        cleaned = _clean_nemotron_markdown("<x_0.1><y_0.2>ข้อความบรรทัด1<x_0.8><y_0.3><class_Text>บรรทัด2")
+        self.assertEqual(cleaned, "ข้อความบรรทัด1\nบรรทัด2")
+
+        clamped = _clamp_vllm_args_to_available_memory(
+            ["--dtype", "bfloat16", "--gpu-memory-utilization", "0.85"],
+            avail_ratio=0.50,
+        )
+        self.assertEqual(clamped[clamped.index("--gpu-memory-utilization") + 1], "0.41")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bench_cfg = OCRBenchmarkConfig(
+                sample_size=3,
+                warmup_pages=0,
+                checkpoint_every_n=2,
+                data_dir=str(tmp_path / "data"),
+                output_dir=str(tmp_path / "out"),
+                save_diff_images=False,
+                purge_weights_after_model=True,
+            )
+            bad_model = OCRModelSpec(name="broken-model", display_name="Broken", engine_type="unknown_engine", concurrency=1)
+            good_model = OCRModelSpec(name="tesseract5-tha", display_name="Tesseract", engine_type="mock", concurrency=1)
+
+            with patch("ocr_benchmark.runner.prepare_benchmark_dataset") as mock_prep:
+                from ocr_benchmark.dataset import generate_synthetic_thai_samples
+
+                mock_prep.return_value = generate_synthetic_thai_samples(tmp_path / "data" / "dataset_3", sample_size=3, seed=42)
+                summary = asyncio.run(
+                    run_ocr_suite(
+                        bench_config=bench_cfg,
+                        models=[bad_model, good_model],
+                        run_id="run_fault_iso",
+                        backend_override=None,
+                        use_docker=False,
+                        limit=3,
+                    )
+                )
+            self.assertIn("broken-model", summary["failed_models"])
+            self.assertEqual(summary["models_completed"], 1)
+            self.assertEqual(summary["results"][0]["model"]["name"], "tesseract5-tha")
+
 
 if __name__ == "__main__":
     unittest.main()

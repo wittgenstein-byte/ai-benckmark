@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import threading
 import time
+import traceback
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -341,21 +343,58 @@ async def run_ocr_suite(
         except Exception:
             pass
 
+    failed_models: dict[str, str] = {}
     for spec in models:
         if pause_event is not None and pause_event.is_set():
             break
-        result_payload, paused = await run_single_model(
-            spec=spec,
-            samples=samples,
-            bench_config=bench_config,
-            run_dir=run_dir,
-            run_id=active_run_id,
-            backend_override=backend_override,
-            use_docker=use_docker,
-            hf_token=token,
-            pause_event=pause_event,
-            on_progress=on_progress,
-        )
+        prev = existing_results_by_name.get(spec.name)
+        if prev and int(prev.get("metrics", {}).get("succeeded_pages", 0)) >= len(samples):
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "model_name": spec.name,
+                        "stage": "purged" if prev["metrics"].get("weights_purged") else "completed",
+                        "run_id": active_run_id,
+                        "completed_pages": len(samples),
+                        "total_pages": len(samples),
+                        "metrics": prev["metrics"],
+                    }
+                )
+            continue
+
+        try:
+            result_payload, paused = await run_single_model(
+                spec=spec,
+                samples=samples,
+                bench_config=bench_config,
+                run_dir=run_dir,
+                run_id=active_run_id,
+                backend_override=backend_override,
+                use_docker=use_docker,
+                hf_token=token,
+                pause_event=pause_event,
+                on_progress=on_progress,
+            )
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            print(f"[ERROR] Model '{spec.name}' failed: {err_msg}", file=sys.stderr)
+            traceback.print_exc()
+            if bench_config.purge_weights_after_model and spec.purge_after_run:
+                purge_model_weights(
+                    Path(bench_config.data_dir) / "ephemeral_cache" / sanitize_slug(spec.name)
+                )
+            failed_models[spec.name] = err_msg
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "model_name": spec.name,
+                        "stage": "failed",
+                        "run_id": active_run_id,
+                        "error": err_msg,
+                    }
+                )
+            continue
+
         if result_payload is not None:
             existing_results_by_name[spec.name] = result_payload
             save_leaderboard_and_report(
@@ -381,6 +420,7 @@ async def run_ocr_suite(
         "run_dir": str(run_dir),
         "sample_size": len(samples),
         "models_completed": len(final_results),
+        "failed_models": failed_models,
         "written": {k: str(v) for k, v in written.items()},
         "results": final_results,
     }

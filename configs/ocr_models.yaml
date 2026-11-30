@@ -53,14 +53,21 @@ models:
       - "--dtype"
       - "bfloat16"
       - "--gpu-memory-utilization"
-      - "0.80"
+      - "0.25"
+      - "--max-num-seqs"
+      - "16"
       - "--max-model-len"
       - "16384"
-    user_prompt: "Convert this Thai government document page into clean Markdown preserving all text, Thai numerals, tables, and reading order."
+      - "--limit-mm-per-prompt"
+      - '{"image": 1}'
+    user_prompt: "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
     temperature: 0.0
     max_tokens: 8192
     concurrency: 8
-    extra_body: {}
+    extra_body:
+      repetition_penalty: 1.1
+      top_k: 1
+      skip_special_tokens: false
     purge_after_run: true
 
   - name: "openthai-ocr-md-2.1"
@@ -78,14 +85,21 @@ models:
       - "--dtype"
       - "bfloat16"
       - "--gpu-memory-utilization"
-      - "0.80"
+      - "0.25"
+      - "--max-num-seqs"
+      - "16"
       - "--max-model-len"
       - "16384"
-    user_prompt: "Convert this Thai government document page into clean Markdown preserving all text, Thai numerals, tables, and reading order."
+      - "--limit-mm-per-prompt"
+      - '{"image": 1}'
+    user_prompt: "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
     temperature: 0.0
     max_tokens: 8192
     concurrency: 8
-    extra_body: {}
+    extra_body:
+      repetition_penalty: 1.1
+      top_k: 1
+      skip_special_tokens: false
     purge_after_run: true
 
   - name: "typhoon-ocr-2"
@@ -104,7 +118,7 @@ models:
       - "--max-model-len"
       - "40960"
       - "--gpu-memory-utilization"
-      - "0.85"
+      - "0.35"
       - "--limit-mm-per-prompt"
       - '{"image": 1}'
       - "--default-chat-template-kwargs"

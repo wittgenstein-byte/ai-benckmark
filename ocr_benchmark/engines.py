@@ -169,11 +169,13 @@ def _extract_typhoon_or_json_text(raw_text: str) -> str:
     return raw_text
 
 
-_NEMOTRON_TAG_RE = re.compile(r"<(?:x_\d+(?:\.\d+)?|y_\d+(?:\.\d+)?|class_[^>\s]+)>")
+_NEMOTRON_COORD_TAG_RE = re.compile(r"<(?:x_\d+(?:\.\d+)?|y_\d+(?:\.\d+)?|/?s|predict_[^>\s]+|output_[^>\s]+)>")
+_NEMOTRON_CLASS_TAG_RE = re.compile(r"<class_[^>\s]+>")
 
 
 def _clean_nemotron_markdown(raw_text: str) -> str:
-    cleaned = _NEMOTRON_TAG_RE.sub("", raw_text)
+    cleaned = _NEMOTRON_CLASS_TAG_RE.sub("\n", raw_text)
+    cleaned = _NEMOTRON_COORD_TAG_RE.sub("", cleaned)
     return cleaned.strip()
 
 
@@ -374,6 +376,26 @@ class VLLMVisionEngine(OCREngineAdapter):
 
 class OpenThaiMarkdownEngine(VLLMVisionEngine):
     """Adapter for OpenThai2.0-OCR-Markdown and OpenThai2.1-OCR-Markdown via vLLM."""
+
+    _DEFAULT_PROMPT = "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+
+    def _build_payload(self, image_path: Path, spec: OCRModelSpec, stream: bool) -> dict[str, Any]:
+        payload = super()._build_payload(image_path, spec, stream=stream)
+        data_url = _image_to_data_url(image_path)
+        prompt_text = spec.user_prompt or self._DEFAULT_PROMPT
+        payload["messages"] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt_text},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+        ]
+        payload.setdefault("repetition_penalty", 1.1)
+        payload.setdefault("top_k", 1)
+        payload.setdefault("skip_special_tokens", False)
+        return payload
 
     def _post_process(self, text: str, spec: OCRModelSpec) -> str:
         return _clean_nemotron_markdown(text)
