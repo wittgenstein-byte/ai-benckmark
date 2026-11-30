@@ -218,6 +218,7 @@ if ! RESOLVED_PYTORCH_BASE="$(resolve_arm64_image \
   exit 1
 fi
 
+set_env_var "DOCKER_PLATFORM" "${DOCKER_PLATFORM}"
 set_env_var "BASE_VLLM_IMAGE" "${RESOLVED_VLLM_BASE}"
 set_env_var "BASE_PYTORCH_IMAGE" "${RESOLVED_PYTORCH_BASE}"
 set_env_var "VLLM_DOCKER_IMAGE" "ocr-vllm-spark:latest"

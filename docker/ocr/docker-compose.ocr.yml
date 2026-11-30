@@ -1,5 +1,6 @@
 services:
   ocr-benchmark-ui:
+    platform: "${DOCKER_PLATFORM:-linux/arm64}"
     build:
       context: ../..
       dockerfile: docker/ocr/Dockerfile.pipelines.spark

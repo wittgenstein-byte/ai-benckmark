@@ -15,7 +15,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache
 
-RUN echo "Building ocr-pipelines-spark for TARGETARCH=${TARGETARCH:-arm64}" \
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && if [ "$ARCH" != "arm64" ] && [ "$ARCH" != "amd64" ]; then \
+         echo "ERROR: Unsupported 32-bit or unknown architecture '$ARCH'. DGX Spark GB10 requires 64-bit 'arm64' (linux/arm64)." >&2; \
+         exit 1; \
+       fi \
+    && echo "Building ocr-pipelines-spark for verified 64-bit arch=$ARCH" \
     && apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     tesseract-ocr \
