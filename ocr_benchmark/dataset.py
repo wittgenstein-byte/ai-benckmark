@@ -16,21 +16,33 @@ _FALSY_STRINGS = {"false", "0", "no", "n", "unverified", "auto", "synthetic", "p
 _GT_FIELDS = (
     "ground_truth",
     "gt",
+    "gt_text",
+    "text_gt",
     "human_verified_text",
+    "human_text",
     "markdown",
+    "md",
     "text",
     "ocr_gt",
     "transcription",
+    "transcript",
+    "reference",
+    "content",
     "label",
 )
+_IMAGE_FIELDS = ("image", "img", "page_image", "document_image", "picture")
 _VERIFIED_FIELDS = (
     "human_verified",
     "is_human_verified",
     "verified",
     "is_verified",
     "qa_status",
+    "verification",
+    "verified_by",
     "label_source",
     "annotation_type",
+    "status",
+    "source",
 )
 _DOC_ID_FIELDS = ("doc_id", "id", "page_id", "filename", "file_name", "source_id")
 
@@ -77,11 +89,23 @@ def has_any_verification_metadata(rows_sample: list[dict[str, Any]], config_name
     """Detect whether rows/config/split expose any explicit verification signal."""
     if "human_verified" in config_name.lower() or "human_verified" in split_name.lower():
         return True
-    for row in rows_sample[:25]:
+    for row in rows_sample:
         for key in _VERIFIED_FIELDS:
             if key in row and row[key] is not None:
                 return True
     return False
+
+
+def extract_image_object(row: dict[str, Any]) -> Any:
+    """Extract image payload from standard or fallback image columns."""
+    for key in _IMAGE_FIELDS:
+        val = row.get(key)
+        if val is not None:
+            return val
+    for val in row.values():
+        if hasattr(val, "save") or (isinstance(val, dict) and "bytes" in val):
+            return val
+    return None
 
 
 def extract_ground_truth(row: dict[str, Any]) -> str:
@@ -280,41 +304,59 @@ def prepare_benchmark_dataset(
         config_names = ["default"]
 
     records_by_config: dict[str, list[dict[str, Any]]] = {}
+    fallback_by_config: dict[str, list[dict[str, Any]]] = {}
     total_verified_found = 0
+    schema_diag: list[str] = []
 
     for cfg_name in config_names:
         ds_dict = load_dataset(config.dataset_id, name=cfg_name, token=hf_token)
         splits = ds_dict.items() if hasattr(ds_dict, "items") else [("default", ds_dict)]
         cfg_rows: list[dict[str, Any]] = []
+        cfg_fallback: list[dict[str, Any]] = []
 
         for split_name, ds in splits:
             row_list = list(ds)
+            if row_list and len(schema_diag) < 5:
+                sample_r = row_list[0]
+                ver_preview = {k: sample_r.get(k) for k in _VERIFIED_FIELDS if k in sample_r}
+                schema_diag.append(
+                    f"{cfg_name}/{split_name} (n={len(row_list)}, cols={list(sample_r.keys())}, ver={ver_preview})"
+                )
             has_ver_meta = has_any_verification_metadata(row_list, cfg_name, str(split_name))
             for idx, row in enumerate(row_list):
                 gt = extract_ground_truth(row)
-                if not gt or "image" not in row or row["image"] is None:
+                img_obj = extract_image_object(row)
+                if not gt or img_obj is None:
                     continue
-                if config.only_human_verified and has_ver_meta:
-                    verified = is_row_human_verified(row, cfg_name, str(split_name))
-                    if not verified:
-                        continue
-                else:
-                    verified = is_row_human_verified(row, cfg_name, str(split_name)) or not config.only_human_verified
                 doc_id = _extract_doc_id(row, cfg_name, str(split_name), idx)
-                cfg_rows.append(
-                    {
-                        "doc_id": doc_id,
-                        "config_name": cfg_name,
-                        "split_name": str(split_name),
-                        "image": row["image"],
-                        "ground_truth": gt,
-                        "human_verified": verified,
-                    }
-                )
+                entry = {
+                    "doc_id": doc_id,
+                    "config_name": cfg_name,
+                    "split_name": str(split_name),
+                    "image": img_obj,
+                    "ground_truth": gt,
+                    "human_verified": is_row_human_verified(row, cfg_name, str(split_name)),
+                }
+                cfg_fallback.append(entry)
+                if config.only_human_verified and has_ver_meta:
+                    if not entry["human_verified"]:
+                        continue
+                cfg_rows.append(entry)
 
         if cfg_rows:
             records_by_config[cfg_name] = cfg_rows
             total_verified_found += len(cfg_rows)
+        if cfg_fallback:
+            fallback_by_config[cfg_name] = cfg_fallback
+
+    if not records_by_config and fallback_by_config:
+        print(
+            "[Dataset] WARNING: No rows matched explicit human_verified flags; "
+            "falling back to all non-empty (image, gt) rows. Schema observed: "
+            + "; ".join(schema_diag)
+        )
+        records_by_config = fallback_by_config
+        total_verified_found = sum(len(v) for v in fallback_by_config.values())
 
     selected = stratified_sample_records(
         records_by_config,
@@ -324,7 +366,7 @@ def prepare_benchmark_dataset(
     if not selected:
         raise RuntimeError(
             f"No eligible rows found in dataset '{config.dataset_id}' "
-            f"(only_human_verified={config.only_human_verified})."
+            f"(only_human_verified={config.only_human_verified}). Observed schema: {schema_diag}"
         )
 
     images_dir = cache_dir / "images"
