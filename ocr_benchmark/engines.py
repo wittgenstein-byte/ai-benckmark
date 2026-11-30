@@ -1,0 +1,705 @@
+"""OCR & VLM inference adapters for all 9 models plus reading-order sorting and mock backend."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import mimetypes
+import os
+import random
+import re
+import statistics
+import subprocess
+import time
+import urllib.request
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ocr_benchmark.config import OCRModelSpec
+
+
+@dataclass
+class OCRPagePrediction:
+    """Single-page OCR output and timing telemetry."""
+
+    success: bool
+    text: str
+    latency_ms: float
+    ttft_ms: float | None = None
+    decode_tps: float | None = None
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    error: str | None = None
+
+
+def sort_ocr_boxes_reading_order(
+    items: list[dict[str, Any]],
+    line_tol_ratio: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Group OCR text boxes into lines top-to-bottom and sort left-to-right within each line."""
+    if not items:
+        return []
+
+    enriched: list[dict[str, Any]] = []
+    heights: list[float] = []
+    for item in items:
+        text = str(item.get("text", "")).strip()
+        poly = item.get("polygon") or item.get("bbox") or []
+        if not text or not poly:
+            continue
+        xs = [float(pt[0]) for pt in poly]
+        ys = [float(pt[1]) for pt in poly]
+        y_min, y_max = min(ys), max(ys)
+        h = max(1.0, y_max - y_min)
+        heights.append(h)
+        enriched.append(
+            {
+                "text": text,
+                "score": float(item.get("score", 1.0)),
+                "polygon": poly,
+                "_x_min": min(xs),
+                "_y_center": (y_min + y_max) / 2.0,
+            }
+        )
+
+    if not enriched:
+        return []
+
+    median_h = statistics.median(heights) if heights else 20.0
+    tol = max(median_h * line_tol_ratio, 8.0)
+
+    enriched.sort(key=lambda b: (b["_y_center"], b["_x_min"]))
+    lines: list[list[dict[str, Any]]] = []
+    line_means: list[float] = []
+
+    for box in enriched:
+        if not lines:
+            lines.append([box])
+            line_means.append(box["_y_center"])
+            continue
+        if abs(box["_y_center"] - line_means[-1]) <= tol:
+            lines[-1].append(box)
+            line_means[-1] = sum(b["_y_center"] for b in lines[-1]) / len(lines[-1])
+        else:
+            lines.append([box])
+            line_means.append(box["_y_center"])
+
+    ordered: list[dict[str, Any]] = []
+    for line in lines:
+        line.sort(key=lambda b: b["_x_min"])
+        for b in line:
+            ordered.append({"text": b["text"], "score": b["score"], "polygon": b["polygon"], "_line_idx": len(ordered)})
+    return ordered
+
+
+def join_reading_order_lines(items: list[dict[str, Any]], line_tol_ratio: float = 0.5) -> str:
+    """Sort OCR boxes in reading order and join boxes on the same line with spaces."""
+    if not items:
+        return ""
+    enriched: list[dict[str, Any]] = []
+    heights: list[float] = []
+    for item in items:
+        text = str(item.get("text", "")).strip()
+        poly = item.get("polygon") or item.get("bbox") or []
+        if not text or not poly:
+            continue
+        xs = [float(pt[0]) for pt in poly]
+        ys = [float(pt[1]) for pt in poly]
+        y_min, y_max = min(ys), max(ys)
+        heights.append(max(1.0, y_max - y_min))
+        enriched.append({"text": text, "_x_min": min(xs), "_y_center": (y_min + y_max) / 2.0})
+
+    if not enriched:
+        return ""
+
+    tol = max((statistics.median(heights) if heights else 20.0) * line_tol_ratio, 8.0)
+    enriched.sort(key=lambda b: (b["_y_center"], b["_x_min"]))
+
+    lines: list[list[dict[str, Any]]] = []
+    line_means: list[float] = []
+    for box in enriched:
+        if not lines or abs(box["_y_center"] - line_means[-1]) > tol:
+            lines.append([box])
+            line_means.append(box["_y_center"])
+        else:
+            lines[-1].append(box)
+            line_means[-1] = sum(b["_y_center"] for b in lines[-1]) / len(lines[-1])
+
+    rendered_lines: list[str] = []
+    for line in lines:
+        line.sort(key=lambda b: b["_x_min"])
+        rendered_lines.append(" ".join(b["text"] for b in line))
+    return "\n".join(rendered_lines)
+
+
+def _image_to_data_url(image_path: Path) -> str:
+    mime, _ = mimetypes.guess_type(str(image_path))
+    mime = mime or "image/png"
+    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _extract_typhoon_or_json_text(raw_text: str) -> str:
+    """If Typhoon OCR2 returned JSON layout blocks, extract text in reading order."""
+    stripped = raw_text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", stripped, flags=re.DOTALL).strip()
+    if not (stripped.startswith("[") or stripped.startswith("{")):
+        return raw_text
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return raw_text
+    if isinstance(parsed, dict):
+        for key in ("elements", "layouts", "blocks", "pages"):
+            if isinstance(parsed.get(key), list):
+                parsed = parsed[key]
+                break
+        else:
+            if isinstance(parsed.get("text"), str):
+                return parsed["text"]
+    if isinstance(parsed, list):
+        parts = [str(item["text"]).strip() for item in parsed if isinstance(item, dict) and str(item.get("text", "")).strip()]
+        if parts:
+            return "\n".join(parts)
+    return raw_text
+
+
+_NEMOTRON_TAG_RE = re.compile(r"<(?:x_\d+(?:\.\d+)?|y_\d+(?:\.\d+)?|class_[^>\s]+)>")
+
+
+def _clean_nemotron_markdown(raw_text: str) -> str:
+    cleaned = _NEMOTRON_TAG_RE.sub("", raw_text)
+    return cleaned.strip()
+
+
+class OCREngineAdapter(ABC):
+    """Unified async interface for OCR and VLM page transcription."""
+
+    @abstractmethod
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        """Transcribe a full document page image into text/Markdown."""
+
+    async def close(self) -> None:
+        return None
+
+
+class VLLMVisionEngine(OCREngineAdapter):
+    """Streaming OpenAI-compatible Vision-Language client for vLLM endpoints."""
+
+    def __init__(self, max_connections: int = 32) -> None:
+        try:
+            import httpx  # type: ignore
+
+            limits = httpx.Limits(
+                max_connections=max_connections,
+                max_keepalive_connections=max_connections,
+            )
+            self._httpx = httpx
+            self._client = httpx.AsyncClient(limits=limits)
+        except ImportError:
+            self._httpx = None
+            self._client = None
+
+    def _build_payload(self, image_path: Path, spec: OCRModelSpec, stream: bool) -> dict[str, Any]:
+        data_url = _image_to_data_url(image_path)
+        messages: list[dict[str, Any]] = []
+        if spec.system_prompt:
+            messages.append({"role": "system", "content": spec.system_prompt})
+        prompt_text = spec.user_prompt or "Transcribe all text on this document page accurately."
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "text", "text": prompt_text},
+                ],
+            }
+        )
+        served_name = spec.name
+        if "--served-model-name" in spec.vllm_serve_args:
+            idx = spec.vllm_serve_args.index("--served-model-name")
+            if idx + 1 < len(spec.vllm_serve_args):
+                served_name = spec.vllm_serve_args[idx + 1]
+
+        payload: dict[str, Any] = {
+            "model": served_name,
+            "messages": messages,
+            "temperature": spec.temperature,
+            "max_tokens": spec.max_tokens,
+            "stream": stream,
+        }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        if spec.extra_body:
+            payload.update(spec.extra_body)
+        return payload
+
+    def _post_process(self, text: str, spec: OCRModelSpec) -> str:
+        if "typhoon" in spec.name.lower():
+            return _extract_typhoon_or_json_text(text)
+        return text
+
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        url = f"{spec.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {spec.api_key}",
+            "Content-Type": "application/json",
+        }
+        start_t = time.perf_counter()
+
+        if self._client is None:
+            payload = self._build_payload(image_path, spec, stream=False)
+
+            def _sync_urllib() -> dict[str, Any]:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            try:
+                data = await asyncio.to_thread(_sync_urllib)
+                elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+                content = data["choices"][0]["message"]["content"] or ""
+                usage = data.get("usage") or {}
+                out_tok = int(usage.get("completion_tokens") or max(1, len(content) // 4))
+                return OCRPagePrediction(
+                    success=True,
+                    text=self._post_process(content, spec),
+                    latency_ms=elapsed_ms,
+                    ttft_ms=elapsed_ms,
+                    decode_tps=out_tok / max(elapsed_ms / 1000.0, 1e-3),
+                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    output_tokens=out_tok,
+                )
+            except Exception as exc:
+                return OCRPagePrediction(
+                    success=False,
+                    text="",
+                    latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+
+        payload = self._build_payload(image_path, spec, stream=True)
+        first_token_t: float | None = None
+        parts: list[str] = []
+        prompt_tokens = 0
+        output_tokens = 0
+
+        try:
+            async with self._client.stream("POST", url, headers=headers, json=payload, timeout=timeout_s) as resp:
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    return OCRPagePrediction(
+                        success=False,
+                        text="",
+                        latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                        error=f"HTTP {resp.status_code}: {body.decode('utf-8', errors='replace')[:300]}",
+                    )
+
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        if usage.get("prompt_tokens") is not None:
+                            prompt_tokens = int(usage["prompt_tokens"])
+                        if usage.get("completion_tokens") is not None:
+                            output_tokens = int(usage["completion_tokens"])
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        token_txt = delta.get("content") or ""
+                        if token_txt:
+                            if first_token_t is None:
+                                first_token_t = time.perf_counter()
+                            parts.append(str(token_txt))
+
+            end_t = time.perf_counter()
+            total_s = max(end_t - start_t, 1e-6)
+            ttft_s = (first_token_t - start_t) if first_token_t is not None else total_s
+            text = self._post_process("".join(parts), spec)
+            if output_tokens <= 0 and text:
+                output_tokens = max(1, len(text) // 4)
+            decode_s = max(total_s - ttft_s, 1e-3)
+            decode_tps = output_tokens / decode_s if output_tokens > 0 else 0.0
+            return OCRPagePrediction(
+                success=True,
+                text=text,
+                latency_ms=total_s * 1000.0,
+                ttft_ms=ttft_s * 1000.0,
+                decode_tps=decode_tps,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+            )
+        except Exception as exc:
+            return OCRPagePrediction(
+                success=False,
+                text="",
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+
+class OpenThaiMarkdownEngine(VLLMVisionEngine):
+    """Adapter for OpenThai2.0-OCR-Markdown and OpenThai2.1-OCR-Markdown via vLLM."""
+
+    def _post_process(self, text: str, spec: OCRModelSpec) -> str:
+        return _clean_nemotron_markdown(text)
+
+
+class TesseractEngine(OCREngineAdapter):
+    """Adapter for Tesseract 5 with tessdata_best (`tha+eng`)."""
+
+    def __init__(self, env_overrides: dict[str, str] | None = None) -> None:
+        self._env = dict(os.environ)
+        if env_overrides:
+            self._env.update(env_overrides)
+
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        lang = str(spec.engine_options.get("lang", "tha+eng"))
+        oem = str(spec.engine_options.get("oem", 1))
+        psm = str(spec.engine_options.get("psm", 3))
+        start_t = time.perf_counter()
+
+        def _run() -> str:
+            cmd = ["tesseract", str(image_path), "stdout", "-l", lang, "--oem", oem, "--psm", psm]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._env,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or f"tesseract exited with {proc.returncode}")
+            return proc.stdout
+
+        try:
+            text = await asyncio.to_thread(_run)
+            return OCRPagePrediction(
+                success=True,
+                text=text.strip(),
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+            )
+        except Exception as exc:
+            return OCRPagePrediction(
+                success=False,
+                text="",
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+
+class AksonOCREngine(OCREngineAdapter):
+    """Adapter for Remtir/AksonOCR-Lite ONNX pipeline."""
+
+    def __init__(self, env_overrides: dict[str, str] | None = None) -> None:
+        self._env = dict(os.environ)
+        if env_overrides:
+            self._env.update(env_overrides)
+
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        start_t = time.perf_counter()
+
+        def _run() -> str:
+            try:
+                import aksonocr  # type: ignore
+
+                if hasattr(aksonocr, "ocr"):
+                    res = aksonocr.ocr(str(image_path))
+                    return res if isinstance(res, str) else getattr(res, "markdown", str(res))
+            except ImportError:
+                pass
+
+            proc = subprocess.run(
+                ["aksonocr", str(image_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._env,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or f"aksonocr exited with {proc.returncode}")
+            return proc.stdout
+
+        try:
+            text = await asyncio.to_thread(_run)
+            return OCRPagePrediction(
+                success=True,
+                text=text.strip(),
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+            )
+        except Exception as exc:
+            return OCRPagePrediction(
+                success=False,
+                text="",
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+
+class DoclingEasyOCREngine(OCREngineAdapter):
+    """Adapter for Docling DocumentConverter with EasyOCR (`th`, `en`)."""
+
+    def __init__(self, spec: OCRModelSpec) -> None:
+        self._spec = spec
+        self._converter: Any = None
+
+    def _ensure_converter(self) -> Any:
+        if self._converter is not None:
+            return self._converter
+        from docling.datamodel.base_models import InputFormat  # type: ignore
+        from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions  # type: ignore
+        from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption  # type: ignore
+
+        langs = list(self._spec.engine_options.get("lang", ["th", "en"]))
+        use_gpu = bool(self._spec.engine_options.get("use_gpu", True))
+        ocr_opts = EasyOcrOptions(lang=langs, use_gpu=use_gpu)
+        pipe_opts = PdfPipelineOptions()
+        pipe_opts.do_ocr = True
+        pipe_opts.ocr_options = ocr_opts
+
+        self._converter = DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(pipeline_options=pipe_opts),
+                InputFormat.IMAGE: ImageFormatOption(pipeline_options=pipe_opts),
+            }
+        )
+        return self._converter
+
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        start_t = time.perf_counter()
+
+        def _run() -> str:
+            converter = self._ensure_converter()
+            res = converter.convert(str(image_path))
+            return res.document.export_to_markdown()
+
+        try:
+            text = await asyncio.to_thread(_run)
+            return OCRPagePrediction(
+                success=True,
+                text=text.strip(),
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+            )
+        except Exception as exc:
+            return OCRPagePrediction(
+                success=False,
+                text="",
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+
+class PaddleOCRV5ThaiEngine(OCREngineAdapter):
+    """Adapter for PaddleOCR PP-OCRv5 Thai (with reading-order polygon sorting)."""
+
+    def __init__(self, spec: OCRModelSpec) -> None:
+        self._spec = spec
+        self._ocr: Any = None
+
+    def _ensure_ocr(self) -> Any:
+        if self._ocr is not None:
+            return self._ocr
+        from paddleocr import PaddleOCR  # type: ignore
+
+        opts = self._spec.engine_options
+        det_model = str(opts.get("det_model", "PP-OCRv5_server_det"))
+        rec_model = str(opts.get("rec_model", "th_PP-OCRv5_mobile_rec"))
+        use_gpu = bool(opts.get("use_gpu", False))
+        cpu_threads = int(opts.get("cpu_threads", 4))
+
+        kwargs: dict[str, Any] = {
+            "text_detection_model_name": det_model,
+            "text_recognition_model_name": rec_model,
+            "device": "gpu" if use_gpu else "cpu",
+            "use_doc_orientation_classify": False,
+            "use_doc_unwarping": False,
+            "use_textline_orientation": False,
+        }
+        if not use_gpu:
+            kwargs["cpu_threads"] = cpu_threads
+        self._ocr = PaddleOCR(**kwargs)
+        return self._ocr
+
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        start_t = time.perf_counter()
+
+        def _run() -> str:
+            ocr = self._ensure_ocr()
+            raw_results = ocr.predict(input=str(image_path))
+            boxes: list[dict[str, Any]] = []
+            for res in raw_results:
+                data = getattr(res, "json", res)
+                data = data() if callable(data) else data
+                data = data.get("res", data) if isinstance(data, dict) else {}
+                texts = data.get("rec_texts", [])
+                scores = data.get("rec_scores", [])
+                polys = data.get("rec_polys", [])
+                for text, score, poly in zip(texts, scores, polys):
+                    t = str(text).strip()
+                    if t:
+                        boxes.append({"text": t, "score": float(score), "polygon": poly})
+            return join_reading_order_lines(boxes)
+
+        try:
+            text = await asyncio.to_thread(_run)
+            return OCRPagePrediction(
+                success=True,
+                text=text.strip(),
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+            )
+        except Exception as exc:
+            return OCRPagePrediction(
+                success=False,
+                text="",
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+
+class MockOCREngine(OCREngineAdapter):
+    """Deterministic simulator for all 9 models when running `--backend mock` without GPUs."""
+
+    _PROFILE_PARAMS: dict[str, tuple[float, float, bool]] = {
+        "tesseract5-tha": (0.14, 180.0, False),
+        "akson-ocr-lite": (0.06, 95.0, False),
+        "openthai-ocr-md-2.0": (0.04, 140.0, True),
+        "openthai-ocr-md-2.1": (0.025, 130.0, True),
+        "typhoon-ocr-2": (0.03, 155.0, True),
+        "qwen36-35b-a3b-vlm": (0.02, 260.0, True),
+        "docling-easyocr": (0.11, 220.0, False),
+        "paddleocr-ppocrv5-thai": (0.05, 110.0, False),
+        "openthai2.0-qwen3.8-27b": (0.018, 290.0, True),
+    }
+
+    async def predict_page(
+        self,
+        image_path: Path,
+        spec: OCRModelSpec,
+        timeout_s: float,
+        ground_truth_hint: str = "",
+    ) -> OCRPagePrediction:
+        err_rate, base_ms, is_vlm = self._PROFILE_PARAMS.get(spec.name, (0.05, 120.0, False))
+        rng = random.Random(f"{spec.name}:{image_path.name}")
+        delay_s = max(0.002, (base_ms * (0.85 + rng.random() * 0.35)) / 5000.0)
+        await asyncio.sleep(delay_s)
+
+        chars = list(ground_truth_hint or "ทดสอบระบบอ่านเอกสารราชการไทย")
+        mutated: list[str] = []
+        i = 0
+        while i < len(chars):
+            ch = chars[i]
+            roll = rng.random()
+            if ch != " " and roll < err_rate * 0.45:
+                # Simulated omission (deletion)
+                i += 1
+                continue
+            if ch != " " and roll < err_rate * 0.85:
+                # Simulated substitution
+                mutated.append("ด" if ch != "ด" else "ต")
+                i += 1
+                continue
+            mutated.append(ch)
+            if ch != " " and roll < err_rate:
+                mutated.append(" ")
+            i += 1
+
+        text = "".join(mutated)
+        sim_latency_ms = base_ms * (0.82 + rng.random() * 0.45)
+        out_tokens = max(16, len(text) // 3)
+        ttft_ms = sim_latency_ms * 0.28 if is_vlm else None
+        decode_tps = (out_tokens / max((sim_latency_ms * 0.72) / 1000.0, 1e-3)) if is_vlm else None
+        return OCRPagePrediction(
+            success=True,
+            text=text,
+            latency_ms=sim_latency_ms,
+            ttft_ms=ttft_ms,
+            decode_tps=decode_tps,
+            prompt_tokens=1024 if is_vlm else 0,
+            output_tokens=out_tokens if is_vlm else 0,
+        )
+
+
+def create_ocr_engine(
+    spec: OCRModelSpec,
+    backend_override: str | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> OCREngineAdapter:
+    """Factory creating the requested OCR or VLM engine adapter."""
+    if backend_override == "mock" or spec.engine_type == "mock":
+        return MockOCREngine()
+    if spec.engine_type == "vllm_vision":
+        return VLLMVisionEngine(max_connections=max(spec.concurrency + 8, 16))
+    if spec.engine_type == "openthai_md":
+        return OpenThaiMarkdownEngine(max_connections=max(spec.concurrency + 8, 16))
+    if spec.engine_type == "tesseract":
+        return TesseractEngine(env_overrides=env_overrides)
+    if spec.engine_type == "akson_ocr":
+        return AksonOCREngine(env_overrides=env_overrides)
+    if spec.engine_type == "docling_easyocr":
+        return DoclingEasyOCREngine(spec)
+    if spec.engine_type == "paddleocr_v5_thai":
+        return PaddleOCRV5ThaiEngine(spec)
+    raise ValueError(f"Unsupported OCR engine_type: '{spec.engine_type}'")

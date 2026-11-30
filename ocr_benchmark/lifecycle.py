@@ -1,0 +1,224 @@
+"""Ephemeral Pull -> Container Serve -> Purge disk/memory lifecycle manager."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+from ocr_benchmark.config import OCRModelSpec
+
+
+def _safe_name(name: str) -> str:
+    return "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in name)
+
+
+def measure_dir_size_gb(path: Path) -> float:
+    """Compute recursive directory size in gigabytes (GiB)."""
+    if not path.exists():
+        return 0.0
+    total_bytes = 0
+    for root, _, files in os.walk(path):
+        for fname in files:
+            fpath = Path(root) / fname
+            try:
+                total_bytes += fpath.stat().st_size
+            except OSError:
+                continue
+    return total_bytes / (1024**3)
+
+
+def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
+    """Point HuggingFace, PaddleX, EasyOCR, Torch, and Tesseract caches inside `cache_dir`."""
+    hf_dir = cache_dir / "hf"
+    paddle_dir = cache_dir / "paddlex"
+    easyocr_dir = cache_dir / "easyocr"
+    torch_dir = cache_dir / "torch"
+    tess_dir = cache_dir / "tessdata"
+    for d in (hf_dir, paddle_dir, easyocr_dir, torch_dir, tess_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return {
+        "HF_HOME": str(hf_dir),
+        "HUGGINGFACE_HUB_CACHE": str(hf_dir / "hub"),
+        "PADDLE_PDX_CACHE_HOME": str(paddle_dir),
+        "EASYOCR_MODULE_PATH": str(easyocr_dir),
+        "TORCH_HOME": str(torch_dir),
+        "TESSDATA_PREFIX": str(tess_dir),
+    }
+
+
+@dataclass
+class PullResult:
+    cache_dir: Path
+    disk_gb: float
+    pull_time_s: float
+    env_overrides: dict[str, str]
+
+
+def pull_model_weights(
+    spec: OCRModelSpec,
+    data_dir: Path,
+    hf_token: str | None = None,
+    backend_override: str | None = None,
+) -> PullResult:
+    """Pull full model weights/assets into an ephemeral per-model directory."""
+    cache_dir = data_dir / "ephemeral_cache" / _safe_name(spec.name)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    env_overrides = build_ephemeral_env(cache_dir)
+    start_t = time.perf_counter()
+
+    if backend_override == "mock" or spec.engine_type == "mock":
+        dummy_bin = cache_dir / "mock_weights.bin"
+        if not dummy_bin.exists():
+            dummy_bin.write_bytes(b"MOCKWEIGHT" * 65536)  # ~640 KB real disk allocation for purge verification
+        return PullResult(
+            cache_dir=cache_dir,
+            disk_gb=measure_dir_size_gb(cache_dir),
+            pull_time_s=time.perf_counter() - start_t,
+            env_overrides=env_overrides,
+        )
+
+    if spec.engine_type == "tesseract":
+        tess_dir = Path(env_overrides["TESSDATA_PREFIX"])
+        for lang_code in ("tha", "eng"):
+            target = tess_dir / f"{lang_code}.traineddata"
+            if not target.exists():
+                url = f"https://github.com/tesseract-ocr/tessdata_best/raw/main/{lang_code}.traineddata"
+                urllib.request.urlretrieve(url, str(target))
+    elif spec.engine_type in {"vllm_vision", "openthai_md", "akson_ocr"} and spec.hf_repo_id:
+        model_dir = cache_dir / "model"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from huggingface_hub import snapshot_download  # type: ignore
+
+            snapshot_download(
+                repo_id=spec.hf_repo_id,
+                revision=spec.revision or "main",
+                local_dir=str(model_dir),
+                token=hf_token,
+            )
+        except ImportError:
+            cmd = [
+                "hf",
+                "download",
+                spec.hf_repo_id,
+                "--revision",
+                spec.revision or "main",
+                "--local-dir",
+                str(model_dir),
+            ]
+            env = dict(os.environ, **env_overrides)
+            if hf_token:
+                env["HF_TOKEN"] = hf_token
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to download {spec.hf_repo_id}: {proc.stderr.strip()}")
+    elif spec.engine_type == "docling_easyocr":
+        env = dict(os.environ, **env_overrides)
+        subprocess.run(
+            ["docling-tools", "models", "download", "easyocr", "--easyocr-lang", "th", "--easyocr-lang", "en"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    elif spec.engine_type == "paddleocr_v5_thai":
+        os.environ.update(env_overrides)
+
+    return PullResult(
+        cache_dir=cache_dir,
+        disk_gb=measure_dir_size_gb(cache_dir),
+        pull_time_s=time.perf_counter() - start_t,
+        env_overrides=env_overrides,
+    )
+
+
+class DockerModelOrchestrator:
+    """Start/stop ephemeral vLLM Docker containers on DGX Spark to release 100% Unified Memory."""
+
+    def __init__(
+        self,
+        container_name: str = "ocr-bench-vllm",
+        vllm_image: str | None = None,
+        hf_token: str | None = None,
+    ) -> None:
+        self.container_name = container_name
+        self.vllm_image = vllm_image or os.environ.get("VLLM_DOCKER_IMAGE", "nvcr.io/nvidia/vllm:latest")
+        self.hf_token = hf_token or os.environ.get("HF_TOKEN", "")
+
+    def stop_container(self) -> None:
+        if not shutil.which("docker"):
+            return
+        subprocess.run(["docker", "rm", "-f", self.container_name], capture_output=True, check=False)
+
+    def start_vllm_for_model(
+        self,
+        spec: OCRModelSpec,
+        cache_dir: Path,
+        ready_timeout_s: float = 600.0,
+    ) -> float:
+        """Launch ephemeral vLLM container mounted on `cache_dir` and wait until healthy."""
+        self.stop_container()
+        parsed = urlparse(spec.base_url)
+        host_port = parsed.port or 8000
+        model_path_in_cache = cache_dir / "model"
+        serve_target = "/models/model" if model_path_in_cache.exists() else spec.hf_repo_id
+
+        cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            self.container_name,
+            "--gpus",
+            "all",
+            "--ipc=host",
+            "-p",
+            f"{host_port}:8000",
+            "-v",
+            f"{cache_dir.resolve()}:/models",
+            "-e",
+            "HF_HOME=/models/hf",
+        ]
+        if self.hf_token:
+            cmd.extend(["-e", f"HF_TOKEN={self.hf_token}"])
+        cmd.extend([self.vllm_image, "vllm", "serve", serve_target, *spec.vllm_serve_args])
+
+        start_t = time.perf_counter()
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to start vLLM container for {spec.name}: {proc.stderr.strip()}")
+
+        health_url = f"http://127.0.0.1:{host_port}/v1/models"
+        deadline = start_t + ready_timeout_s
+        while time.perf_counter() < deadline:
+            try:
+                req = urllib.request.Request(
+                    health_url,
+                    headers={"Authorization": f"Bearer {spec.api_key}"},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    if resp.status == 200:
+                        return time.perf_counter() - start_t
+            except Exception:
+                pass
+            time.sleep(2.0)
+
+        self.stop_container()
+        raise TimeoutError(f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s")
+
+
+def purge_model_weights(cache_dir: Path) -> tuple[float, bool]:
+    """Delete ephemeral weights directory and return (freed_gb, purged_ok)."""
+    if not cache_dir.exists():
+        return 0.0, True
+    size_before = measure_dir_size_gb(cache_dir)
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    purged = not cache_dir.exists()
+    return size_before, purged

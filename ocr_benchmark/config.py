@@ -1,0 +1,154 @@
+"""Configuration dataclasses and YAML/JSON profile loader for Thai OCR benchmarking."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from llm_benchmark.config import _expand_env_vars
+
+
+@dataclass
+class OCRModelSpec:
+    """Configuration for a single OCR or VLM model under test."""
+
+    name: str
+    display_name: str
+    engine_type: str
+    hf_repo_id: str = ""
+    revision: str = "main"
+    container_group: str = "ocr-pipelines"  # "vllm-spark" or "ocr-pipelines"
+    base_url: str = "http://localhost:8000/v1"
+    api_key: str = "EMPTY"
+    vllm_serve_args: list[str] = field(default_factory=list)
+    system_prompt: str = ""
+    user_prompt: str = ""
+    temperature: float = 0.0
+    max_tokens: int = 8192
+    concurrency: int = 4
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    engine_options: dict[str, Any] = field(default_factory=dict)
+    purge_after_run: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "OCRModelSpec":
+        expanded = _expand_env_vars(data)
+        name = str(expanded["name"])
+        return cls(
+            name=name,
+            display_name=str(expanded.get("display_name", name)),
+            engine_type=str(expanded["engine_type"]).lower(),
+            hf_repo_id=str(expanded.get("hf_repo_id", "")),
+            revision=str(expanded.get("revision", "main")),
+            container_group=str(expanded.get("container_group", "ocr-pipelines")).lower(),
+            base_url=str(expanded.get("base_url", "http://localhost:8000/v1")).rstrip("/"),
+            api_key=str(expanded.get("api_key", "EMPTY")) or "EMPTY",
+            vllm_serve_args=[str(x) for x in expanded.get("vllm_serve_args", [])],
+            system_prompt=str(expanded.get("system_prompt", "")),
+            user_prompt=str(expanded.get("user_prompt", "")),
+            temperature=float(expanded.get("temperature", 0.0)),
+            max_tokens=int(expanded.get("max_tokens", 8192)),
+            concurrency=max(1, int(expanded.get("concurrency", 4))),
+            extra_body=dict(expanded.get("extra_body", {})),
+            engine_options=dict(expanded.get("engine_options", {})),
+            purge_after_run=bool(expanded.get("purge_after_run", True)),
+        )
+
+    def config_hash(self) -> str:
+        """Return a short deterministic hash of the model configuration."""
+        payload = asdict(self)
+        payload.pop("api_key", None)
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:12]
+
+
+@dataclass
+class OCRBenchmarkConfig:
+    """Global benchmark parameters for the Thai government OCR suite."""
+
+    dataset_id: str = "narawit16/thai-govern-test-ocr"
+    only_human_verified: bool = True
+    sample_size: int = 100
+    sample_seed: int = 42
+    warmup_pages: int = 2
+    checkpoint_every_n: int = 20
+    request_timeout_s: float = 300.0
+    monitor_interval_s: float = 0.5
+    data_dir: str = "./ocr_benchmark_data"
+    output_dir: str = "./ocr_benchmark_outputs"
+    save_diff_images: bool = True
+    worst_k_images: int = 10
+    auto_git_commit: bool = False
+    purge_weights_after_model: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "OCRBenchmarkConfig":
+        expanded = _expand_env_vars(data)
+        return cls(
+            dataset_id=str(expanded.get("dataset_id", "narawit16/thai-govern-test-ocr")),
+            only_human_verified=bool(expanded.get("only_human_verified", True)),
+            sample_size=max(1, int(expanded.get("sample_size", 100))),
+            sample_seed=int(expanded.get("sample_seed", 42)),
+            warmup_pages=max(0, int(expanded.get("warmup_pages", 2))),
+            checkpoint_every_n=max(1, int(expanded.get("checkpoint_every_n", 20))),
+            request_timeout_s=float(expanded.get("request_timeout_s", 300.0)),
+            monitor_interval_s=max(0.1, float(expanded.get("monitor_interval_s", 0.5))),
+            data_dir=str(expanded.get("data_dir", "./ocr_benchmark_data")),
+            output_dir=str(expanded.get("output_dir", "./ocr_benchmark_outputs")),
+            save_diff_images=bool(expanded.get("save_diff_images", True)),
+            worst_k_images=max(1, int(expanded.get("worst_k_images", 10))),
+            auto_git_commit=bool(expanded.get("auto_git_commit", False)),
+            purge_weights_after_model=bool(expanded.get("purge_weights_after_model", True)),
+        )
+
+
+def load_ocr_config(config_path: str | Path) -> tuple[OCRBenchmarkConfig, dict[str, OCRModelSpec]]:
+    """Load OCRBenchmarkConfig and ordered OCRModelSpec mapping from YAML or JSON."""
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(f"OCR config file not found: {path}")
+
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    elif suffix in {".yaml", ".yml"}:
+        try:
+            import yaml  # type: ignore
+
+            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except ImportError as exc:
+            sibling_json = path.with_suffix(".json")
+            if sibling_json.exists():
+                payload = json.loads(sibling_json.read_text(encoding="utf-8"))
+            else:
+                raise RuntimeError(
+                    "PyYAML is required to load .yaml/.yml OCR configs when no sibling .json exists. "
+                    "Install PyYAML (`pip install pyyaml`) or pass a .json config."
+                ) from exc
+    else:
+        raise ValueError(f"Unsupported config format '{suffix}'. Use .yaml, .yml, or .json.")
+
+    if not isinstance(payload, dict):
+        raise ValueError("OCR config root must be a mapping.")
+
+    bench_cfg = OCRBenchmarkConfig.from_dict(payload.get("benchmark", {}))
+    raw_models = payload.get("models", [])
+    models: dict[str, OCRModelSpec] = {}
+
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            spec = OCRModelSpec.from_dict(item)
+            models[spec.name] = spec
+    elif isinstance(raw_models, dict):
+        for key, item in raw_models.items():
+            merged = dict(item)
+            merged.setdefault("name", key)
+            spec = OCRModelSpec.from_dict(merged)
+            models[spec.name] = spec
+    else:
+        raise ValueError("Config 'models' must be a list or mapping.")
+
+    return bench_cfg, models
