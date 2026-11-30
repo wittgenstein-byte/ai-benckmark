@@ -12,8 +12,9 @@ from ocr_benchmark._png import write_solid_rgb_png
 from ocr_benchmark.config import OCRBenchmarkConfig
 
 _TRUTHY_STRINGS = {"true", "1", "yes", "y", "verified", "human", "human_verified", "pass", "ok"}
-_FALSY_STRINGS = {"false", "0", "no", "n", "unverified", "auto", "synthetic", "pending", "rejected"}
+_FALSY_STRINGS = {"false", "0", "no", "n", "unverified", "auto", "synthetic", "pending", "rejected", "llm", "pseudo", "ocr", "draft", "none"}
 _GT_FIELDS = (
+    "ground_truth_text",
     "ground_truth",
     "gt",
     "gt_text",
@@ -32,6 +33,7 @@ _GT_FIELDS = (
 )
 _IMAGE_FIELDS = ("image", "img", "page_image", "document_image", "picture")
 _VERIFIED_FIELDS = (
+    "gt_status",
     "human_verified",
     "is_human_verified",
     "verified",
@@ -41,8 +43,6 @@ _VERIFIED_FIELDS = (
     "verified_by",
     "label_source",
     "annotation_type",
-    "status",
-    "source",
 )
 _DOC_ID_FIELDS = ("doc_id", "id", "page_id", "filename", "file_name", "source_id")
 
@@ -78,7 +78,7 @@ def is_row_human_verified(row: dict[str, Any], config_name: str = "", split_name
         if isinstance(val, (int, float)):
             return bool(val)
         text = str(val).strip().lower()
-        if text in _TRUTHY_STRINGS:
+        if text in _TRUTHY_STRINGS or "human_verified" in text:
             return True
         if text in _FALSY_STRINGS:
             return False
@@ -118,11 +118,23 @@ def extract_ground_truth(row: dict[str, Any]) -> str:
 
 
 def _extract_doc_id(row: dict[str, Any], config_name: str, split_name: str, idx: int) -> str:
+    base = ""
     for key in _DOC_ID_FIELDS:
         val = row.get(key)
         if val is not None and str(val).strip():
-            return str(val).strip()
-    return f"{config_name}_{split_name}_{idx:05d}"
+            base = str(val).strip()
+            break
+    if not base:
+        return f"{config_name}_{split_name}_{idx:05d}"
+
+    page_num = row.get("page_num")
+    if page_num is not None and str(page_num).strip() != "":
+        p_str = f"p{int(page_num):03d}" if str(page_num).isdigit() else f"p{page_num}"
+        if p_str not in base and f"page{page_num}" not in base.lower():
+            base = f"{base}_{p_str}"
+    if not base.startswith(f"{config_name}__"):
+        base = f"{config_name}__{base}"
+    return base
 
 
 def stratified_sample_records(
@@ -315,25 +327,42 @@ def prepare_benchmark_dataset(
         cfg_fallback: list[dict[str, Any]] = []
 
         for split_name, ds in splits:
-            row_list = list(ds)
-            if row_list and len(schema_diag) < 5:
-                sample_r = row_list[0]
+            col_names = list(getattr(ds, "column_names", []) or [])
+            has_img_col = any(c in col_names for c in _IMAGE_FIELDS) or not col_names
+            if not has_img_col:
+                continue
+
+            # Scan lightweight metadata columns first without decoding thousands of PIL images
+            meta_cols = [c for c in col_names if c not in _IMAGE_FIELDS]
+            if meta_cols and hasattr(ds, "select_columns"):
+                meta_ds = ds.select_columns(meta_cols)
+                meta_rows = meta_ds.to_pylist() if hasattr(meta_ds, "to_pylist") else list(meta_ds)
+            else:
+                meta_rows = list(ds)
+
+            if meta_rows and len(schema_diag) < 8:
+                sample_r = meta_rows[0]
                 ver_preview = {k: sample_r.get(k) for k in _VERIFIED_FIELDS if k in sample_r}
                 schema_diag.append(
-                    f"{cfg_name}/{split_name} (n={len(row_list)}, cols={list(sample_r.keys())}, ver={ver_preview})"
+                    f"{cfg_name}/{split_name} (n={len(meta_rows)}, cols={col_names or list(sample_r.keys())}, ver={ver_preview})"
                 )
-            has_ver_meta = has_any_verification_metadata(row_list, cfg_name, str(split_name))
-            for idx, row in enumerate(row_list):
+            has_ver_meta = has_any_verification_metadata(meta_rows, cfg_name, str(split_name))
+            seen_ids: set[str] = set()
+            for idx, row in enumerate(meta_rows):
                 gt = extract_ground_truth(row)
-                img_obj = extract_image_object(row)
-                if not gt or img_obj is None:
+                if not gt:
                     continue
                 doc_id = _extract_doc_id(row, cfg_name, str(split_name), idx)
+                if doc_id in seen_ids:
+                    doc_id = f"{doc_id}_{idx:05d}"
+                seen_ids.add(doc_id)
+
                 entry = {
                     "doc_id": doc_id,
                     "config_name": cfg_name,
                     "split_name": str(split_name),
-                    "image": img_obj,
+                    "_ds_ref": ds,
+                    "_row_idx": idx,
                     "ground_truth": gt,
                     "human_verified": is_row_human_verified(row, cfg_name, str(split_name)),
                 }
@@ -369,6 +398,11 @@ def prepare_benchmark_dataset(
             f"(only_human_verified={config.only_human_verified}). Observed schema: {schema_diag}"
         )
 
+    print(
+        f"[Dataset] Matched {total_verified_found} human_verified pages across "
+        f"{len(records_by_config)} configs -> stratified {len(selected)} pages."
+    )
+
     images_dir = cache_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     samples: list[OCRSample] = []
@@ -376,7 +410,11 @@ def prepare_benchmark_dataset(
         safe_cfg = _safe_token(str(item["config_name"]))
         safe_id = _safe_token(str(item["doc_id"]))
         img_path = images_dir / f"{idx:03d}__{safe_cfg}__{safe_id}.png"
-        _save_image_object(item["image"], img_path)
+        full_row = item["_ds_ref"][int(item["_row_idx"])]
+        img_obj = extract_image_object(full_row)
+        if img_obj is None:
+            raise ValueError(f"Missing image payload in {item['config_name']} row {item['_row_idx']}")
+        _save_image_object(img_obj, img_path)
         samples.append(
             OCRSample(
                 sample_index=idx,

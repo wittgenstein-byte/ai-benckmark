@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
 from ocr_benchmark.dataset import (
+    _extract_doc_id,
+    extract_ground_truth,
     is_row_human_verified,
     prepare_benchmark_dataset,
     stratified_sample_records,
@@ -128,6 +130,16 @@ class TestStratifiedDatasetSampling(unittest.TestCase):
         self.assertTrue(is_row_human_verified({"human_verified": True}, "cfg"))
         self.assertFalse(is_row_human_verified({"human_verified": False}, "cfg"))
         self.assertTrue(is_row_human_verified({}, "human_verified_forms"))
+        self.assertEqual(
+            extract_ground_truth({"ground_truth_text": "ประกาศสำนักนายกฯ", "gt_status": "human_verified"}),
+            "ประกาศสำนักนายกฯ",
+        )
+        self.assertTrue(is_row_human_verified({"gt_status": "human_verified", "source": "sll"}, "dla_bulk", "train"))
+        self.assertFalse(is_row_human_verified({"gt_status": "pseudo_label", "source": "sll"}, "dla_bulk", "train"))
+        self.assertEqual(
+            _extract_doc_id({"doc_id": "doc01", "page_num": 3}, "lawgoth", "train", 0),
+            "lawgoth__doc01_p003",
+        )
 
         counts = {"forms": 300, "circulars": 220, "gazettes": 151, "minutes": 100}
         self.assertEqual(sum(counts.values()), 771)
