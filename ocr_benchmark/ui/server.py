@@ -23,6 +23,12 @@ from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.runner import generate_run_id, run_ocr_suite
 from ocr_benchmark.visualizer import build_diff_spans, sanitize_slug
 
+try:
+    from fastapi import Body, FastAPI, HTTPException, Request  # type: ignore
+    from fastapi.responses import FileResponse, HTMLResponse  # type: ignore
+except ImportError:  # pragma: no cover - stdlib fallback when FastAPI is not installed
+    Body = FastAPI = HTTPException = Request = FileResponse = HTMLResponse = Any  # type: ignore
+
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
@@ -388,8 +394,8 @@ def _extract_token(headers: Any, query_token: str | None = None) -> str | None:
 
 def create_fastapi_app(controller: BenchmarkUIController) -> Any:
     """Create FastAPI application when `fastapi` is available."""
-    from fastapi import Body, FastAPI, HTTPException, Request  # type: ignore
-    from fastapi.responses import FileResponse, HTMLResponse  # type: ignore
+    if FastAPI is Any:
+        raise RuntimeError("FastAPI is not installed; install fastapi and uvicorn or use stdlib HTTP server.")
 
     app = FastAPI(title="Thai OCR Benchmark Dashboard")
 

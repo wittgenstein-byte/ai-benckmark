@@ -388,6 +388,10 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("/opt/ocr-venv", pipe_dockerfile)
 
     def test_ui_token_auth_enforced_when_configured(self) -> None:
+        import ocr_benchmark.ui.server as server_mod
+
+        self.assertTrue(hasattr(server_mod, "Request"))
+        self.assertTrue(hasattr(server_mod, "HTMLResponse"))
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = OCRBenchmarkConfig(data_dir=str(tmp_path / "data"), output_dir=str(tmp_path / "out"))
