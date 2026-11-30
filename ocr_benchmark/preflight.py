@@ -68,14 +68,14 @@ def _probe_local_engine(engine_type: str) -> dict[str, Any]:
             return {"ok": False, "detail": f"onnxruntime missing: {exc}"}
 
     if engine_type == "docling_easyocr":
-        missing: list[str] = []
+        errors: list[str] = []
         for mod in ("docling", "easyocr"):
             try:
                 __import__(mod)
-            except Exception:
-                missing.append(mod)
-        if missing:
-            return {"ok": False, "detail": f"missing packages: {', '.join(missing)}"}
+            except Exception as exc:
+                errors.append(f"{mod} ({type(exc).__name__}: {exc})")
+        if errors:
+            return {"ok": False, "detail": "import failed: " + "; ".join(errors)}
         return {"ok": True, "detail": "docling + easyocr importable"}
 
     if engine_type == "paddleocr_v5_thai":

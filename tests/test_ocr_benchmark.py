@@ -436,7 +436,7 @@ class TestSecurityHardening(unittest.TestCase):
             ["--dtype", "bfloat16", "--gpu-memory-utilization", "0.85"],
             avail_ratio=0.50,
         )
-        self.assertEqual(clamped[clamped.index("--gpu-memory-utilization") + 1], "0.41")
+        self.assertEqual(clamped[clamped.index("--gpu-memory-utilization") + 1], "0.45")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -594,6 +594,25 @@ class TestSecurityHardening(unittest.TestCase):
                 self.assertTrue(ok_report["ok"])
                 self.assertTrue(ok_report["models"][0]["ok"])
                 self.assertTrue(ok_report["models"][1]["ok"])
+
+    def test_preflight_reports_exact_easyocr_import_error(self) -> None:
+        from ocr_benchmark.preflight import _probe_local_engine
+
+        fake_docling = MagicMock()
+
+        def _fail_on_easyocr(name: str, *args, **kwargs):
+            if name == "easyocr":
+                raise RuntimeError("operator torchvision::nms does not exist")
+            return fake_docling
+
+        with (
+            patch.dict(sys.modules, {"docling": fake_docling}),
+            patch("builtins.__import__", side_effect=_fail_on_easyocr),
+        ):
+            res = _probe_local_engine("docling_easyocr")
+            self.assertFalse(res["ok"])
+            self.assertIn("RuntimeError", res["detail"])
+            self.assertIn("torchvision::nms", res["detail"])
 
 
 if __name__ == "__main__":

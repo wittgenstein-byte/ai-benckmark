@@ -222,7 +222,7 @@ def _clamp_vllm_args_to_available_memory(
     ratio = avail_ratio if avail_ratio is not None else _read_linux_available_memory_ratio()
     if ratio is None:
         return list(args)
-    safe_cap = round(max(0.15, min(0.88, ratio * 0.82)), 2)
+    safe_cap = round(max(0.15, min(0.88, ratio * 0.90)), 2)
     out = list(args)
     for idx, tok in enumerate(out):
         if tok == "--gpu-memory-utilization" and idx + 1 < len(out):

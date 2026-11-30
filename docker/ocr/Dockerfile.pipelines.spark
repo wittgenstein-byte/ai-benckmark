@@ -28,6 +28,10 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     tesseract-ocr-eng \
     libgl1 \
     libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libxcb1 \
     libgomp1 \
     libraqm0 \
     fonts-noto-core \
@@ -39,8 +43,7 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
 
 # Create venv inheriting NGC system site-packages (keeps GB10 sm_121 PyTorch and avoids Debian RECORD uninstall errors)
 RUN python3 -m venv --system-site-packages /opt/ocr-venv \
-    && /opt/ocr-venv/bin/pip install --upgrade pip \
-    && /opt/ocr-venv/bin/python3 -c "import importlib.metadata as m; pkgs=['torch','torchvision','torchaudio']; lines=[f'{p}=={m.version(p)}' for p in pkgs if p in {d.metadata['Name'].lower() for d in m.distributions()}]; open('/tmp/ngc-constraints.txt','w').write('\n'.join(lines) + ('\n' if lines else ''))"
+    && /opt/ocr-venv/bin/pip install --upgrade pip
 
 # Layer 1: Core OCR benchmark, UI, Tesseract, and ONNX dependencies
 RUN pip install \
@@ -61,18 +64,38 @@ RUN pip install \
 # Layer 2: AksonOCR-Lite
 RUN pip install "git+https://github.com/Remtir/AksonOCR-Lite"
 
-# Layer 3: Docling + EasyOCR (preserve NGC PyTorch via -c /tmp/ngc-constraints.txt)
-RUN (pip install -c /tmp/ngc-constraints.txt docling easyocr || pip install docling easyocr) \
-    && rm -f /tmp/ngc-constraints.txt
-
-# Layer 4: PaddleOCR (>=3.0 runs via ONNXRuntime on aarch64; optional Spark GB10 GPU Paddle wheel supported)
+# Layer 3 & 4: Docling + EasyOCR + PaddleOCR, keeping system CUDA torch/torchvision ABI intact
 ARG ENABLE_SPARK_GPU_PADDLE=false
 ARG SPARK_PADDLE_WHEEL_URL=""
-RUN if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ] && [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
+RUN set -eux; \
+    SYS_TORCH_OK=0; \
+    if /usr/bin/python3 -c "import torch, torchvision; from torchvision.ops import nms" >/dev/null 2>&1; then \
+      SYS_TORCH_OK=1; \
+    fi; \
+    pip install docling "python-bidi!=0.5.0" easyocr; \
+    if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ] && [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
       pip install "$SPARK_PADDLE_WHEEL_URL"; \
-    fi \
-    && pip install "paddleocr>=3.0.0" \
-    && chmod -R a+rX /opt/ocr-venv
+    fi; \
+    pip install "paddleocr>=3.0.0"; \
+    if [ "$SYS_TORCH_OK" = "1" ]; then \
+      rm -rf /opt/ocr-venv/lib/python*/site-packages/torch \
+             /opt/ocr-venv/lib/python*/site-packages/torch-* \
+             /opt/ocr-venv/lib/python*/site-packages/torchvision* \
+             /opt/ocr-venv/lib/python*/site-packages/torchaudio* \
+             /opt/ocr-venv/lib/python*/site-packages/functorch*; \
+    elif ! /opt/ocr-venv/bin/python3 -c "import torch, torchvision; from torchvision.ops import nms" >/dev/null 2>&1; then \
+      pip install --force-reinstall torch torchvision; \
+    fi; \
+    python3 -c "import os, pathlib, bidi; \
+try: \
+    from bidi.algorithm import get_display; \
+except ImportError: \
+    p = pathlib.Path(bidi.__file__); \
+    if p.name == '__init__.py': \
+        (p.parent / 'algorithm.py').write_text('from bidi import get_display\n', encoding='utf-8')"; \
+    chmod -R a+rX /opt/ocr-venv
+
+RUN python3 -c "import cv2, torch, torchvision, pytesseract, onnxruntime, docling, easyocr, paddleocr; from torchvision.ops import nms; from docling.document_converter import DocumentConverter; print('Verified ocr-pipelines-spark imports OK! CUDA:', torch.cuda.is_available())"
 
 RUN mkdir -p /tmp/.cache && chmod 1777 /tmp/.cache
 

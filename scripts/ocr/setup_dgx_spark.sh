@@ -364,7 +364,7 @@ docker run --rm \
 echo ""
 echo "=== [5/5] Starting Web UI Control Center (Bound strictly to 127.0.0.1:${OCR_UI_PORT:-8080}) ==="
 export VLLM_DOCKER_IMAGE="ocr-vllm-spark:latest"
-docker compose -f docker/ocr/docker-compose.ocr.yml up -d
+docker compose --env-file "${ENV_FILE}" -f docker/ocr/docker-compose.ocr.yml up -d --force-recreate
 
 echo ""
 echo "============================================================"
