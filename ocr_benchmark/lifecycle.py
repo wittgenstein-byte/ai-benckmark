@@ -95,25 +95,6 @@ def pull_model_weights(
                 url = f"https://github.com/tesseract-ocr/tessdata_best/raw/main/{lang_code}.traineddata"
                 urllib.request.urlretrieve(url, str(target))
     elif spec.engine_type in {"vllm_vision", "openthai_md", "akson_ocr"} and spec.hf_repo_id:
-        min_bf16_gb = spec.engine_options.get("min_free_mem_gb_for_bf16")
-        fallback_repo = str(spec.engine_options.get("fallback_hf_repo_id", "")).strip()
-        avail_gb = _read_linux_available_memory_gb()
-        if min_bf16_gb is not None and fallback_repo and avail_gb is not None:
-            try:
-                threshold_gb = float(min_bf16_gb)
-            except (TypeError, ValueError):
-                threshold_gb = 0.0
-            if threshold_gb > 0 and avail_gb < threshold_gb:
-                print(
-                    f"[Memory Guard] {spec.name}: host MemAvailable={avail_gb:.1f}GB < {threshold_gb:.1f}GB; "
-                    f"switching {spec.hf_repo_id} -> {fallback_repo}"
-                )
-                spec.hf_repo_id = fallback_repo
-                spec.revision = str(spec.engine_options.get("fallback_revision", "main"))
-                for idx, tok in enumerate(spec.vllm_serve_args):
-                    if tok == "--dtype" and idx + 1 < len(spec.vllm_serve_args) and spec.vllm_serve_args[idx + 1] == "bfloat16":
-                        spec.vllm_serve_args[idx + 1] = "auto"
-
         model_dir = cache_dir / "model"
         model_dir.mkdir(parents=True, exist_ok=True)
         try:

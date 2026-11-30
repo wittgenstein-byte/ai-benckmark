@@ -164,7 +164,6 @@ models:
       - '{"enable_thinking": false}'
     engine_options:
       min_free_mem_gb_for_bf16: 76
-      fallback_hf_repo_id: "Qwen/Qwen3.6-35B-A3B-FP8"
     system_prompt: "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, translate, explain, or omit dotted lines, numbers, or headers."
     user_prompt: "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim."
     temperature: 0.0
@@ -231,7 +230,6 @@ models:
       - '{"enable_thinking": false}'
     engine_options:
       min_free_mem_gb_for_bf16: 60
-      fallback_hf_repo_id: "iapp/openthai2.0-qwen3.8-27b-NVFP4"
     system_prompt: "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, explain, or omit any text."
     user_prompt: "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim."
     temperature: 0.0

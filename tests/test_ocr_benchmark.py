@@ -470,7 +470,7 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertEqual(summary["models_completed"], 1)
             self.assertEqual(summary["results"][0]["model"]["name"], "tesseract5-tha")
 
-    def test_preflight_and_memory_guard_fallback(self) -> None:
+    def test_preflight_checks_exact_bf16_memory_and_cuda(self) -> None:
         from ocr_benchmark.lifecycle import pull_model_weights
         from ocr_benchmark.preflight import run_preflight_checks
 
@@ -487,10 +487,7 @@ class TestSecurityHardening(unittest.TestCase):
                 hf_repo_id="Qwen/Qwen3.6-35B-A3B",
                 container_group="vllm-spark",
                 vllm_serve_args=["--served-model-name", "qwen36", "--dtype", "bfloat16"],
-                engine_options={
-                    "min_free_mem_gb_for_bf16": 76,
-                    "fallback_hf_repo_id": "Qwen/Qwen3.6-35B-A3B-FP8",
-                },
+                engine_options={"min_free_mem_gb_for_bf16": 76},
             )
 
             with (
@@ -498,20 +495,20 @@ class TestSecurityHardening(unittest.TestCase):
                 patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": True, "detail": "vLLM 0.9 CUDA OK (gpus=1)"}),
                 patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")) as mock_hf,
             ):
-                report = run_preflight_checks(bench_cfg, [spec], use_docker=True)
-                self.assertTrue(report["ok"])
-                self.assertEqual(report["models"][0]["hf_repo_id"], "Qwen/Qwen3.6-35B-A3B-FP8")
-                self.assertTrue(report["models"][0]["using_fallback_quant"])
-                mock_hf.assert_called_once_with("Qwen/Qwen3.6-35B-A3B-FP8", hf_token=None)
+                low_mem_report = run_preflight_checks(bench_cfg, [spec], use_docker=True)
+                self.assertFalse(low_mem_report["ok"])
+                self.assertFalse(low_mem_report["models"][0]["mem_ok"])
+                self.assertEqual(low_mem_report["models"][0]["hf_repo_id"], "Qwen/Qwen3.6-35B-A3B")
+                mock_hf.assert_called_once_with("Qwen/Qwen3.6-35B-A3B", hf_token=None)
 
             with (
                 patch("ocr_benchmark.preflight._read_linux_available_memory_gb", return_value=90.0),
-                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": False, "detail": "CUDA is NOT available"}),
+                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": True, "detail": "vLLM 0.9 CUDA OK (gpus=1)"}),
                 patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
             ):
-                bad_report = run_preflight_checks(bench_cfg, [spec], use_docker=True)
-                self.assertFalse(bad_report["ok"])
-                self.assertFalse(bad_report["models"][0]["ok"])
+                ok_report = run_preflight_checks(bench_cfg, [spec], use_docker=True)
+                self.assertTrue(ok_report["ok"])
+                self.assertTrue(ok_report["models"][0]["mem_ok"])
 
             downloaded_repos: list[str] = []
 
@@ -527,9 +524,9 @@ class TestSecurityHardening(unittest.TestCase):
                 patch("ocr_benchmark.lifecycle._read_linux_available_memory_gb", return_value=62.0),
             ):
                 pull_model_weights(spec, tmp_path / "data")
-                self.assertEqual(downloaded_repos, ["Qwen/Qwen3.6-35B-A3B-FP8"])
-                self.assertEqual(spec.hf_repo_id, "Qwen/Qwen3.6-35B-A3B-FP8")
-                self.assertEqual(spec.vllm_serve_args[spec.vllm_serve_args.index("--dtype") + 1], "auto")
+                self.assertEqual(downloaded_repos, ["Qwen/Qwen3.6-35B-A3B"])
+                self.assertEqual(spec.hf_repo_id, "Qwen/Qwen3.6-35B-A3B")
+                self.assertEqual(spec.vllm_serve_args[spec.vllm_serve_args.index("--dtype") + 1], "bfloat16")
 
 
 if __name__ == "__main__":

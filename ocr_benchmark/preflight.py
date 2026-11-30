@@ -170,20 +170,18 @@ def run_preflight_checks(
     for spec in models:
         notes: list[str] = []
         active_repo = spec.hf_repo_id
-        fallback_repo = str(spec.engine_options.get("fallback_hf_repo_id", "")).strip()
         min_bf16 = spec.engine_options.get("min_free_mem_gb_for_bf16")
-        using_fallback = False
+        mem_ok = True
 
-        if min_bf16 is not None and fallback_repo and avail_ram_gb is not None:
+        if min_bf16 is not None and avail_ram_gb is not None:
             try:
                 threshold_gb = float(min_bf16)
             except (TypeError, ValueError):
                 threshold_gb = 0.0
             if threshold_gb > 0 and avail_ram_gb < threshold_gb:
-                using_fallback = True
-                active_repo = fallback_repo
+                mem_ok = False
                 notes.append(
-                    f"MemAvailable={avail_ram_gb:.1f}GB < {threshold_gb:.1f}GB -> will auto-switch to {fallback_repo}"
+                    f"MemAvailable={avail_ram_gb:.1f}GB < {threshold_gb:.1f}GB required for BF16 {active_repo} — free unified memory before running"
                 )
 
         if spec.container_group == "vllm-spark":
@@ -196,7 +194,7 @@ def run_preflight_checks(
         if active_repo:
             repo_ok, repo_detail = _probe_hf_repo(active_repo, hf_token=hf_token)
 
-        model_ok = bool(engine_probe.get("ok")) and repo_ok
+        model_ok = bool(engine_probe.get("ok")) and repo_ok and mem_ok
         if not model_ok:
             all_models_ok = False
         model_results.append(
@@ -205,7 +203,7 @@ def run_preflight_checks(
                 "engine_type": spec.engine_type,
                 "container_group": spec.container_group,
                 "hf_repo_id": active_repo,
-                "using_fallback_quant": using_fallback,
+                "mem_ok": mem_ok,
                 "ok": model_ok,
                 "engine_ok": bool(engine_probe.get("ok")),
                 "engine_detail": str(engine_probe.get("detail", "")),
