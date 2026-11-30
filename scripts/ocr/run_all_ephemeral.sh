@@ -29,6 +29,7 @@ docker run --rm -it \
   -e HOME=/tmp \
   -e XDG_CACHE_HOME=/tmp/.cache \
   -e OCR_DOCKER_NETWORK=ocr-bench-net \
+  -e HOST_REPO_ROOT="${REPO_ROOT}" \
   --env-file "${ENV_FILE}" \
   -v "${REPO_ROOT}:/workspace" \
   -v /var/run/docker.sock:/var/run/docker.sock \

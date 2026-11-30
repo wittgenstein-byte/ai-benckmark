@@ -180,6 +180,16 @@ class DockerModelOrchestrator:
         spec.api_key = api_key
 
         docker_network = os.environ.get("OCR_DOCKER_NETWORK", "").strip()
+        host_repo_root = os.environ.get("HOST_REPO_ROOT", "").strip()
+        resolved_cache = cache_dir.resolve()
+        mount_cache_src = str(resolved_cache)
+        if host_repo_root:
+            ws_root = Path("/workspace").resolve()
+            try:
+                rel_cache = resolved_cache.relative_to(ws_root)
+                mount_cache_src = f"{host_repo_root.rstrip('/')}/{rel_cache.as_posix()}"
+            except ValueError:
+                pass
 
         cmd = [
             "docker",
@@ -206,7 +216,7 @@ class DockerModelOrchestrator:
 
         cmd.extend([
             "-v",
-            f"{cache_dir.resolve()}:/models",
+            f"{mount_cache_src}:/models",
             "-e",
             "HOME=/tmp",
             "-e",

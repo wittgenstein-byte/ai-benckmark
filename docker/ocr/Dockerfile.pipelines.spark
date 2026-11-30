@@ -32,6 +32,7 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     libraqm0 \
     fonts-noto-core \
     fonts-tlwg-loma-otf \
+    docker.io \
     git \
     curl \
     && rm -rf /var/lib/apt/lists/*

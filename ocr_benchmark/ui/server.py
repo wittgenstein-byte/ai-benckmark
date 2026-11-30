@@ -354,8 +354,14 @@ class BenchmarkUIController:
                     )
                 )
             except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
                 with self._lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"
+                    for st in self._model_states.values():
+                        if st.get("stage") in {"pulling", "loading_container", "warmup", "running", "rendering_diffs", "committing"}:
+                            st["stage"] = "failed"
             finally:
                 with self._lock:
                     self._is_running = False

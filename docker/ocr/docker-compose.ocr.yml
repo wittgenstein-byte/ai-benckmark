@@ -23,6 +23,7 @@ services:
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/.cache
       OCR_DOCKER_NETWORK: ocr-bench-net
+      HOST_REPO_ROOT: "${HOST_REPO_ROOT:-}"
     volumes:
       - ../..:/workspace
       - /var/run/docker.sock:/var/run/docker.sock

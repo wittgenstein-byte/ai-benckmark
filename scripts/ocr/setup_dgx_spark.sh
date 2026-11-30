@@ -95,6 +95,7 @@ ensure_env_var "OCR_UI_PORT" "8082"
 ensure_env_var "HOST_UID" "${HOST_UID}"
 ensure_env_var "HOST_GID" "${HOST_GID}"
 ensure_env_var "DOCKER_GID" "${DOCKER_GID}"
+set_env_var "HOST_REPO_ROOT" "${REPO_ROOT}"
 ensure_strong_secret "VLLM_API_KEY"
 ensure_strong_secret "OCR_UI_TOKEN"
 
@@ -184,9 +185,8 @@ echo "Resolving compatible ${DOCKER_PLATFORM} base images..."
 if ! RESOLVED_VLLM_BASE="$(resolve_arm64_image \
   "BASE_VLLM_IMAGE" \
   "${BASE_VLLM_IMAGE:-}" \
-  '^(nvcr\.io/nvidia/vllm|timothystewart6/vllm-gb10|vllm/vllm-openai):' \
-  "nvcr.io/nvidia/vllm:26.03-py3" \
-  "nvcr.io/nvidia/vllm:26.02-py3" \
+  '^(vllm/vllm-openai|nvcr\.io/nvidia/vllm|timothystewart6/vllm-gb10):' \
+  "vllm/vllm-openai:cu130-nightly" \
   "nvcr.io/nvidia/vllm:26.01-py3" \
   "nvcr.io/nvidia/vllm:25.12.post1-py3" \
   "nvcr.io/nvidia/vllm:25.12-py3" \
@@ -204,9 +204,7 @@ fi
 if ! RESOLVED_PYTORCH_BASE="$(resolve_arm64_image \
   "BASE_PYTORCH_IMAGE" \
   "${BASE_PYTORCH_IMAGE:-}" \
-  '^nvcr\.io/nvidia/pytorch:' \
-  "nvcr.io/nvidia/pytorch:26.03-py3" \
-  "nvcr.io/nvidia/pytorch:26.02-py3" \
+  '^nvcr\.io/nvidia/pytorch:2(5\.|6\.0[12])' \
   "nvcr.io/nvidia/pytorch:26.01-py3" \
   "nvcr.io/nvidia/pytorch:25.12-py3" \
   "nvcr.io/nvidia/pytorch:25.11-py3" \
