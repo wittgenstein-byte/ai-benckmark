@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from llm_benchmark.monitor import SystemMonitor, diagnose_bottleneck, summarize_system_samples
+from llm_benchmark.monitor import BottleneckDiagnosis, SystemMonitor, SystemSummary, diagnose_bottleneck, summarize_system_samples
 from ocr_benchmark.checkpoint import CheckpointManager, record_model_commit
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.dataset import OCRSample, prepare_benchmark_dataset
@@ -103,7 +103,8 @@ async def run_single_model(
 
         # 4. Run evaluation pages with SystemMonitor & Checkpoint every N pages
         _emit("running", completed_pages=len(records_by_doc), total_pages=total_pages)
-        monitor.start()
+        if backend_override != "mock":
+            monitor.start()
         inf_start_t = time.perf_counter()
         semaphore = asyncio.Semaphore(spec.concurrency)
         write_lock = asyncio.Lock()
@@ -133,6 +134,7 @@ async def run_single_model(
                     output_tokens=pred.output_tokens,
                     success=pred.success,
                     error=pred.error,
+                    gt_table_raw=sample.ground_truth_table,
                 )
                 record = {
                     "sample_index": sample.sample_index,
@@ -140,12 +142,16 @@ async def run_single_model(
                     "config_name": sample.config_name,
                     "image_path": sample.image_path,
                     "ground_truth": sample.ground_truth,
+                    "ground_truth_table": sample.ground_truth_table,
                     "prediction": pred.text,
+                    "pred_boxes": pred.boxes,
                     "gt_norm": gt_norm,
                     "pred_norm": pred_norm,
+                    "table_order_mode": page_m.table_order_mode,
                     "metrics": asdict(page_m),
                     "diff_image_path": "",
                     "diff_html_path": "",
+                    "annotated_image_path": "",
                     "completed_at_utc": datetime.now(timezone.utc).isoformat(),
                 }
                 async with write_lock:
@@ -189,7 +195,7 @@ async def run_single_model(
             return None, True
 
         ordered_records = [records_by_doc[s.doc_id] for s in samples if s.doc_id in records_by_doc]
-        page_metrics_list = [PageEvalMetrics(**r["metrics"]) for r in ordered_records]
+        page_metrics_list = [PageEvalMetrics.from_dict(r["metrics"]) for r in ordered_records]
 
         # Compute pre-purge aggregate so we know exact model_p95_ms for diff card headers
         pre_agg = aggregate_model_metrics(
@@ -202,14 +208,14 @@ async def run_single_model(
             weights_purged=False,
         )
 
-        # 5. Render character-highlighted PNG & HTML diff images into mkdir diff_images/<model>/
+        # 5. Render character-highlighted PNG, annotated document overlay & HTML diffs
         safe_model = sanitize_slug(spec.name)
         all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
         worst_dir = run_dir / "diff_images" / safe_model / "worst_10"
         if bench_config.save_diff_images:
             _emit("rendering_diffs", completed_pages=len(ordered_records), total_pages=total_pages)
             for rec in ordered_records:
-                pm = PageEvalMetrics(**rec["metrics"])
+                pm = PageEvalMetrics.from_dict(rec["metrics"])
                 art = render_page_diff_artifacts(
                     run_dir=run_dir,
                     model_name=spec.name,
@@ -221,9 +227,11 @@ async def run_single_model(
                     gt_norm=rec.get("gt_norm"),
                     pred_norm=rec.get("pred_norm"),
                     model_p95_ms=pre_agg.latency_p95_ms,
+                    pred_boxes=rec.get("pred_boxes"),
                 )
                 rec["diff_image_path"] = str(art["png_path"])
                 rec["diff_html_path"] = str(art["html_path"])
+                rec["annotated_image_path"] = str(art["annotated_path"])
             # Rewrite predictions.jsonl with populated diff paths
             cp_mgr.predictions_path.write_text(
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in ordered_records) + "\n",
@@ -421,6 +429,268 @@ async def run_ocr_suite(
         "sample_size": len(samples),
         "models_completed": len(final_results),
         "failed_models": failed_models,
+        "written": {k: str(v) for k, v in written.items()},
+        "results": final_results,
+    }
+
+
+def _resolve_latest_run_dir(output_dir: Path, run_id: str | None) -> Path:
+    if run_id:
+        candidate = output_dir / Path(run_id).name
+        if not candidate.exists():
+            raise FileNotFoundError(f"Run directory not found: {candidate}")
+        return candidate
+    dirs = sorted([p for p in output_dir.iterdir() if p.is_dir()], key=lambda p: p.name, reverse=True)
+    if not dirs:
+        raise FileNotFoundError(f"No benchmark runs found under {output_dir}")
+    return dirs[0]
+
+
+def re_evaluate_run(
+    bench_config: OCRBenchmarkConfig,
+    run_id: str | None = None,
+    model_names: list[str] | None = None,
+    configured_models: dict[str, OCRModelSpec] | None = None,
+    save_diffs: bool = True,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Re-evaluate saved `predictions.jsonl` using Two-Track metrics and re-render annotated diffs."""
+    output_root = Path(bench_config.output_dir)
+    run_dir = _resolve_latest_run_dir(output_root, run_id)
+    active_run_id = run_dir.name
+
+    manifest_path = run_dir / "sample_manifest_100.json"
+    manifest: dict[str, Any] = {}
+    gt_table_by_doc: dict[str, str] = {}
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for s in manifest.get("samples", []):
+            if s.get("doc_id") and s.get("ground_truth_table"):
+                gt_table_by_doc[str(s["doc_id"])] = str(s["ground_truth_table"])
+
+    lb_path = run_dir / "leaderboard.json"
+    existing_by_name: dict[str, dict[str, Any]] = {}
+    if lb_path.exists():
+        try:
+            old_lb = json.loads(lb_path.read_text(encoding="utf-8"))
+            for item in old_lb.get("models", []):
+                m_name = str(item.get("model", {}).get("name", ""))
+                if m_name:
+                    existing_by_name[m_name] = item
+        except Exception:
+            pass
+
+    models_root = run_dir / "models"
+    if not models_root.exists():
+        raise FileNotFoundError(f"No models directory found in {run_dir}")
+
+    target_slugs = {sanitize_slug(n) for n in model_names} if model_names else None
+    updated_models: list[str] = []
+
+    for model_dir in sorted(models_root.iterdir(), key=lambda p: p.name):
+        if not model_dir.is_dir():
+            continue
+        pred_file = model_dir / "predictions.jsonl"
+        if not pred_file.exists():
+            continue
+
+        # Deduplicate records by doc_id while preserving sample order
+        by_doc: dict[str, dict[str, Any]] = {}
+        for line in pred_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            doc_id = str(rec.get("doc_id", ""))
+            if doc_id:
+                by_doc[doc_id] = rec
+        if not by_doc:
+            continue
+
+        ordered_records = sorted(by_doc.values(), key=lambda r: int(r.get("sample_index", 0)))
+
+        # Resolve model name & OCRModelSpec
+        model_name = model_dir.name
+        old_payload = existing_by_name.get(model_name)
+        if old_payload is None:
+            for k, v in existing_by_name.items():
+                if sanitize_slug(k) == model_dir.name:
+                    model_name = k
+                    old_payload = v
+                    break
+        if configured_models and model_name not in configured_models:
+            for k in configured_models:
+                if sanitize_slug(k) == model_dir.name:
+                    model_name = k
+                    break
+
+        if target_slugs is not None and sanitize_slug(model_name) not in target_slugs and model_dir.name not in target_slugs:
+            continue
+
+        if configured_models and model_name in configured_models:
+            spec = configured_models[model_name]
+        elif old_payload and isinstance(old_payload.get("model"), dict):
+            spec = OCRModelSpec.from_dict(old_payload["model"])
+        else:
+            spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
+
+        total_pages = len(ordered_records)
+        if on_progress is not None:
+            on_progress({"model_name": spec.name, "stage": "re_evaluating", "run_id": active_run_id, "completed_pages": 0, "total_pages": total_pages})
+
+        re_eval_pages: list[PageEvalMetrics] = []
+        opcodes_by_doc: dict[str, list[Any]] = {}
+        for rec in ordered_records:
+            old_pm = PageEvalMetrics.from_dict(rec.get("metrics", {}))
+            gt_raw = str(rec.get("ground_truth", ""))
+            pred_raw = str(rec.get("prediction", ""))
+            gt_tbl = str(rec.get("ground_truth_table") or gt_table_by_doc.get(str(rec.get("doc_id", "")), ""))
+            pm, gt_norm, pred_norm, opcodes = evaluate_page(
+                doc_id=str(rec.get("doc_id", "")),
+                config_name=str(rec.get("config_name", "")),
+                gt_raw=gt_raw,
+                pred_raw=pred_raw,
+                latency_ms=old_pm.latency_ms,
+                ttft_ms=old_pm.ttft_ms,
+                decode_tps=old_pm.decode_tps,
+                output_tokens=old_pm.output_tokens,
+                success=old_pm.success,
+                error=old_pm.error,
+                gt_table_raw=gt_tbl,
+            )
+            rec["gt_norm"] = gt_norm
+            rec["pred_norm"] = pred_norm
+            rec["table_order_mode"] = pm.table_order_mode
+            if gt_tbl:
+                rec["ground_truth_table"] = gt_tbl
+            rec["metrics"] = asdict(pm)
+            re_eval_pages.append(pm)
+            opcodes_by_doc[pm.doc_id] = opcodes
+
+        old_metrics = (old_payload or {}).get("metrics", {})
+        total_inf_s = float(
+            old_metrics.get("total_inference_s")
+            or max(1e-3, sum(p.latency_ms for p in re_eval_pages) / 1000.0)
+        )
+        agg = aggregate_model_metrics(
+            pages=re_eval_pages,
+            total_inference_s=total_inf_s,
+            pull_time_s=float(old_metrics.get("pull_time_s", 0.0)),
+            load_ready_time_s=float(old_metrics.get("load_ready_time_s", 0.0)),
+            model_disk_gb=float(old_metrics.get("model_disk_gb", 0.0)),
+            purged_freed_gb=float(old_metrics.get("purged_freed_gb", 0.0)),
+            weights_purged=bool(old_metrics.get("weights_purged", False)),
+        )
+
+        safe_model = sanitize_slug(spec.name)
+        all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
+        worst_dir = run_dir / "diff_images" / safe_model / "worst_10"
+        if save_diffs:
+            for idx, rec in enumerate(ordered_records, 1):
+                pm = PageEvalMetrics.from_dict(rec["metrics"])
+                art = render_page_diff_artifacts(
+                    run_dir=run_dir,
+                    model_name=spec.name,
+                    sample_index=int(rec.get("sample_index", idx - 1)),
+                    source_image_path=Path(str(rec.get("image_path", ""))),
+                    page_metrics=pm,
+                    gt_raw=str(rec.get("ground_truth", "")),
+                    pred_raw=str(rec.get("prediction", "")),
+                    gt_norm=rec.get("gt_norm"),
+                    pred_norm=rec.get("pred_norm"),
+                    opcodes=opcodes_by_doc.get(pm.doc_id),
+                    model_p95_ms=agg.latency_p95_ms,
+                    pred_boxes=rec.get("pred_boxes"),
+                )
+                rec["diff_image_path"] = str(art["png_path"])
+                rec["diff_html_path"] = str(art["html_path"])
+                rec["annotated_image_path"] = str(art["annotated_path"])
+                if on_progress is not None and (idx % 10 == 0 or idx == total_pages):
+                    on_progress({"model_name": spec.name, "stage": "rendering_diffs", "run_id": active_run_id, "completed_pages": idx, "total_pages": total_pages})
+            populate_worst_k_images(
+                run_dir=run_dir,
+                model_name=spec.name,
+                records=ordered_records,
+                k=bench_config.worst_k_images,
+            )
+
+        pred_file.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in ordered_records) + "\n",
+            encoding="utf-8",
+        )
+
+        # Preserve or synthesize system/bottleneck/commit metadata
+        sys_dict = (old_payload or {}).get("system") or {}
+        if sys_dict:
+            sys_summary = SystemSummary(**{k: v for k, v in sys_dict.items() if k in SystemSummary.__dataclass_fields__})
+        else:
+            sys_summary = summarize_system_samples([])
+        b_dict = (old_payload or {}).get("bottleneck") or {}
+        if b_dict:
+            bottleneck = BottleneckDiagnosis(**{k: v for k, v in b_dict.items() if k in BottleneckDiagnosis.__dataclass_fields__})
+        else:
+            bottleneck = diagnose_bottleneck(sys_summary)
+
+        commit_entry = dict((old_payload or {}).get("commit") or {})
+        if not commit_entry:
+            commit_entry = record_model_commit(run_dir=run_dir, run_id=active_run_id, spec=spec, agg=agg, auto_git_commit=False)
+        else:
+            commit_entry.update(
+                {
+                    "micro_cer": round(agg.micro_cer, 6),
+                    "char_accuracy_pct": round(agg.char_accuracy_pct, 2),
+                    "micro_word_f1": round(agg.micro_word_f1, 6),
+                    "micro_thai_wer": round(agg.micro_thai_wer, 6),
+                    "avg_teds": round(agg.avg_teds, 6) if agg.avg_teds is not None else None,
+                }
+            )
+
+        existing_by_name[spec.name] = build_model_result_payload(
+            spec=spec,
+            agg=agg,
+            sys_summary=sys_summary,
+            bottleneck=bottleneck,
+            commit_entry=commit_entry,
+            diff_images_dir=all_pages_dir,
+            worst_10_dir=worst_dir,
+        )
+        updated_models.append(spec.name)
+        if on_progress is not None:
+            on_progress(
+                {
+                    "model_name": spec.name,
+                    "stage": "purged" if agg.weights_purged else "completed",
+                    "run_id": active_run_id,
+                    "completed_pages": total_pages,
+                    "total_pages": total_pages,
+                    "metrics": asdict(agg),
+                }
+            )
+
+    if not manifest:
+        sample_count = max((int(m["metrics"]["evaluated_pages"]) for m in existing_by_name.values()), default=0)
+        manifest = {
+            "dataset_id": bench_config.dataset_id,
+            "total_human_verified_found": sample_count,
+            "sample_size": sample_count,
+        }
+
+    final_results = list(existing_by_name.values())
+    written = save_leaderboard_and_report(
+        run_dir=run_dir,
+        run_id=active_run_id,
+        bench_config=bench_config,
+        manifest=manifest,
+        model_results=final_results,
+    )
+    return {
+        "run_id": active_run_id,
+        "run_dir": str(run_dir),
+        "sample_size": int(manifest.get("sample_size", 0)),
+        "models_re_evaluated": updated_models,
+        "models_completed": len(final_results),
         "written": {k: str(v) for k, v in written.items()},
         "results": final_results,
     }

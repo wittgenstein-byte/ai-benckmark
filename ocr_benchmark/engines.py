@@ -15,7 +15,7 @@ import subprocess
 import time
 import urllib.request
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,7 @@ from ocr_benchmark.config import OCRModelSpec
 
 @dataclass
 class OCRPagePrediction:
-    """Single-page OCR output and timing telemetry."""
+    """Single-page OCR output, bounding boxes, and timing telemetry."""
 
     success: bool
     text: str
@@ -34,6 +34,7 @@ class OCRPagePrediction:
     prompt_tokens: int = 0
     output_tokens: int = 0
     error: str | None = None
+    boxes: list[dict[str, Any]] = field(default_factory=list)
 
 
 def sort_ocr_boxes_reading_order(
@@ -143,17 +144,23 @@ def _image_to_data_url(image_path: Path) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def _extract_typhoon_or_json_text(raw_text: str) -> str:
-    """If Typhoon OCR2 returned JSON layout blocks, extract text in reading order."""
+def _bbox_to_polygon(x1: float, y1: float, x2: float, y2: float) -> list[list[float]]:
+    lx, rx = (x1, x2) if x1 <= x2 else (x2, x1)
+    ty, by = (y1, y2) if y1 <= y2 else (y2, y1)
+    return [[lx, ty], [rx, ty], [rx, by], [lx, by]]
+
+
+def _extract_typhoon_text_and_boxes(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """If Typhoon OCR2 returned JSON layout blocks, extract text and boxes in reading order."""
     stripped = raw_text.strip()
     if stripped.startswith("```"):
         stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", stripped, flags=re.DOTALL).strip()
     if not (stripped.startswith("[") or stripped.startswith("{")):
-        return raw_text
+        return raw_text, []
     try:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
-        return raw_text
+        return raw_text, []
     if isinstance(parsed, dict):
         for key in ("elements", "layouts", "blocks", "pages"):
             if isinstance(parsed.get(key), list):
@@ -161,22 +168,90 @@ def _extract_typhoon_or_json_text(raw_text: str) -> str:
                 break
         else:
             if isinstance(parsed.get("text"), str):
-                return parsed["text"]
+                return parsed["text"], []
     if isinstance(parsed, list):
-        parts = [str(item["text"]).strip() for item in parsed if isinstance(item, dict) and str(item.get("text", "")).strip()]
+        parts: list[str] = []
+        boxes: list[dict[str, Any]] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text", "")).strip()
+            if not txt:
+                continue
+            parts.append(txt)
+            raw_bbox = item.get("bbox")
+            raw_poly = item.get("polygon")
+            if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+                x1, y1, x2, y2 = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]), float(raw_bbox[3]))
+                boxes.append(
+                    {
+                        "text": txt,
+                        "bbox": [x1, y1, x2, y2],
+                        "polygon": _bbox_to_polygon(x1, y1, x2, y2),
+                        "coord_mode": "auto",
+                        "score": None,
+                        "category": str(item.get("category", "")),
+                    }
+                )
+            elif isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 4:
+                pts = [[float(p[0]), float(p[1])] for p in raw_poly[:4]]
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                boxes.append(
+                    {
+                        "text": txt,
+                        "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                        "polygon": pts,
+                        "coord_mode": "auto",
+                        "score": None,
+                        "category": str(item.get("category", "")),
+                    }
+                )
         if parts:
-            return "\n".join(parts)
-    return raw_text
+            return "\n".join(parts), boxes
+    return raw_text, []
+
+
+def _extract_typhoon_or_json_text(raw_text: str) -> str:
+    """If Typhoon OCR2 returned JSON layout blocks, extract text in reading order."""
+    text, _ = _extract_typhoon_text_and_boxes(raw_text)
+    return text
 
 
 _NEMOTRON_COORD_TAG_RE = re.compile(r"<(?:x_\d+(?:\.\d+)?|y_\d+(?:\.\d+)?|/?s|predict_[^>\s]+|output_[^>\s]+)>")
 _NEMOTRON_CLASS_TAG_RE = re.compile(r"<class_[^>\s]+>")
+_NEMOTRON_SPAN_BOX_RE = re.compile(
+    r"<x_(\d+(?:\.\d+)?)><y_(\d+(?:\.\d+)?)>(.*?)<x_(\d+(?:\.\d+)?)><y_(\d+(?:\.\d+)?)>(?:<class_([^>\s]+)>)?",
+    flags=re.DOTALL,
+)
 
 
 def _clean_nemotron_markdown(raw_text: str) -> str:
     cleaned = _NEMOTRON_CLASS_TAG_RE.sub("\n", raw_text)
     cleaned = _NEMOTRON_COORD_TAG_RE.sub("", cleaned)
     return cleaned.strip()
+
+
+def _extract_nemotron_markdown_and_boxes(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract cleaned Markdown text plus normalized `[0..1]` boxes from Nemotron-Parse tags."""
+    boxes: list[dict[str, Any]] = []
+    for m in _NEMOTRON_SPAN_BOX_RE.finditer(raw_text):
+        x1, y1, inner, x2, y2, cat = m.groups()
+        clean_inner = _clean_nemotron_markdown(inner)
+        if not clean_inner:
+            continue
+        fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+        boxes.append(
+            {
+                "text": clean_inner,
+                "bbox": [min(fx1, fx2), min(fy1, fy2), max(fx1, fx2), max(fy1, fy2)],
+                "polygon": _bbox_to_polygon(fx1, fy1, fx2, fy2),
+                "coord_mode": "norm_1",
+                "score": None,
+                "category": str(cat or ""),
+            }
+        )
+    return _clean_nemotron_markdown(raw_text), boxes
 
 
 class OCREngineAdapter(ABC):
@@ -247,10 +322,10 @@ class VLLMVisionEngine(OCREngineAdapter):
             payload.update(spec.extra_body)
         return payload
 
-    def _post_process(self, text: str, spec: OCRModelSpec) -> str:
+    def _post_process(self, text: str, spec: OCRModelSpec) -> tuple[str, list[dict[str, Any]]]:
         if "typhoon" in spec.name.lower():
-            return _extract_typhoon_or_json_text(text)
-        return text
+            return _extract_typhoon_text_and_boxes(text)
+        return text, []
 
     async def predict_page(
         self,
@@ -283,16 +358,18 @@ class VLLMVisionEngine(OCREngineAdapter):
                 data = await asyncio.to_thread(_sync_urllib)
                 elapsed_ms = (time.perf_counter() - start_t) * 1000.0
                 content = data["choices"][0]["message"]["content"] or ""
+                clean_txt, boxes = self._post_process(content, spec)
                 usage = data.get("usage") or {}
-                out_tok = int(usage.get("completion_tokens") or max(1, len(content) // 4))
+                out_tok = int(usage.get("completion_tokens") or max(1, len(clean_txt) // 4))
                 return OCRPagePrediction(
                     success=True,
-                    text=self._post_process(content, spec),
+                    text=clean_txt,
                     latency_ms=elapsed_ms,
                     ttft_ms=elapsed_ms,
                     decode_tps=out_tok / max(elapsed_ms / 1000.0, 1e-3),
                     prompt_tokens=int(usage.get("prompt_tokens") or 0),
                     output_tokens=out_tok,
+                    boxes=boxes,
                 )
             except Exception as exc:
                 return OCRPagePrediction(
@@ -347,7 +424,7 @@ class VLLMVisionEngine(OCREngineAdapter):
             end_t = time.perf_counter()
             total_s = max(end_t - start_t, 1e-6)
             ttft_s = (first_token_t - start_t) if first_token_t is not None else total_s
-            text = self._post_process("".join(parts), spec)
+            text, boxes = self._post_process("".join(parts), spec)
             if output_tokens <= 0 and text:
                 output_tokens = max(1, len(text) // 4)
             decode_s = max(total_s - ttft_s, 1e-3)
@@ -360,6 +437,7 @@ class VLLMVisionEngine(OCREngineAdapter):
                 decode_tps=decode_tps,
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,
+                boxes=boxes,
             )
         except Exception as exc:
             return OCRPagePrediction(
@@ -397,12 +475,68 @@ class OpenThaiMarkdownEngine(VLLMVisionEngine):
         payload.setdefault("skip_special_tokens", False)
         return payload
 
-    def _post_process(self, text: str, spec: OCRModelSpec) -> str:
-        return _clean_nemotron_markdown(text)
+    def _post_process(self, text: str, spec: OCRModelSpec) -> tuple[str, list[dict[str, Any]]]:
+        return _extract_nemotron_markdown_and_boxes(text)
+
+
+def _parse_tesseract_tsv(tsv_text: str) -> tuple[str, list[dict[str, Any]]] | None:
+    lines = tsv_text.splitlines()
+    if not lines or not lines[0].startswith("level\t"):
+        return None
+    header = lines[0].split("\t")
+    if len(header) < 12:
+        return None
+    col_idx = {name: i for i, name in enumerate(header)}
+    required = {"level", "block_num", "par_num", "line_num", "left", "top", "width", "height", "conf", "text"}
+    if not required.issubset(col_idx):
+        return None
+
+    grouped: dict[tuple[int, int, int], list[str]] = {}
+    boxes: list[dict[str, Any]] = []
+    for row_ln in lines[1:]:
+        parts = row_ln.split("\t")
+        if len(parts) < len(header):
+            continue
+        try:
+            lvl = int(parts[col_idx["level"]])
+            if lvl != 5:
+                continue
+            word = parts[col_idx["text"]].strip()
+            if not word:
+                continue
+            left = float(parts[col_idx["left"]])
+            top = float(parts[col_idx["top"]])
+            width = float(parts[col_idx["width"]])
+            height = float(parts[col_idx["height"]])
+            conf = float(parts[col_idx["conf"]])
+            key = (
+                int(parts[col_idx["block_num"]]),
+                int(parts[col_idx["par_num"]]),
+                int(parts[col_idx["line_num"]]),
+            )
+        except ValueError:
+            continue
+        grouped.setdefault(key, []).append(word)
+        if width > 0 and height > 0:
+            x2, y2 = left + width, top + height
+            boxes.append(
+                {
+                    "text": word,
+                    "bbox": [left, top, x2, y2],
+                    "polygon": _bbox_to_polygon(left, top, x2, y2),
+                    "coord_mode": "pixel",
+                    "score": (conf / 100.0) if conf >= 0 else None,
+                    "category": "word",
+                }
+            )
+    if not grouped:
+        return "", []
+    text = "\n".join(" ".join(words) for words in grouped.values())
+    return text, boxes
 
 
 class TesseractEngine(OCREngineAdapter):
-    """Adapter for Tesseract 5 with tessdata_best (`tha+eng`)."""
+    """Adapter for Tesseract 5 with tessdata_best (`tha+eng`) + word bounding boxes."""
 
     def __init__(self, env_overrides: dict[str, str] | None = None) -> None:
         self._env = dict(os.environ)
@@ -421,8 +555,8 @@ class TesseractEngine(OCREngineAdapter):
         psm = str(spec.engine_options.get("psm", 3))
         start_t = time.perf_counter()
 
-        def _run() -> str:
-            cmd = ["tesseract", str(image_path), "stdout", "-l", lang, "--oem", oem, "--psm", psm]
+        def _run() -> tuple[str, list[dict[str, Any]]]:
+            cmd = ["tesseract", str(image_path), "stdout", "-l", lang, "--oem", oem, "--psm", psm, "tsv"]
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -435,14 +569,18 @@ class TesseractEngine(OCREngineAdapter):
             )
             if proc.returncode != 0:
                 raise RuntimeError(proc.stderr.strip() or f"tesseract exited with {proc.returncode}")
-            return proc.stdout
+            parsed = _parse_tesseract_tsv(proc.stdout)
+            if parsed is not None:
+                return parsed
+            return proc.stdout, []
 
         try:
-            text = await asyncio.to_thread(_run)
+            text, boxes = await asyncio.to_thread(_run)
             return OCRPagePrediction(
                 success=True,
                 text=text.strip(),
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                boxes=boxes,
             )
         except Exception as exc:
             return OCRPagePrediction(
@@ -555,17 +693,58 @@ class DoclingEasyOCREngine(OCREngineAdapter):
     ) -> OCRPagePrediction:
         start_t = time.perf_counter()
 
-        def _run() -> str:
+        def _run() -> tuple[str, list[dict[str, Any]]]:
             converter = self._ensure_converter()
             res = converter.convert(str(image_path))
-            return res.document.export_to_markdown()
+            md = res.document.export_to_markdown()
+            boxes: list[dict[str, Any]] = []
+            try:
+                pages = getattr(res.document, "pages", {}) or {}
+                iterate_fn = getattr(res.document, "iterate_items", None)
+                if callable(iterate_fn):
+                    for item, _level in iterate_fn():
+                        txt = str(getattr(item, "text", "") or "").strip()
+                        provs = getattr(item, "prov", None) or []
+                        if not txt or not provs:
+                            continue
+                        prov = provs[0]
+                        bbox_obj = getattr(prov, "bbox", None)
+                        if bbox_obj is None:
+                            continue
+                        x1 = float(getattr(bbox_obj, "l", 0.0))
+                        x2 = float(getattr(bbox_obj, "r", 0.0))
+                        t_val = float(getattr(bbox_obj, "t", 0.0))
+                        b_val = float(getattr(bbox_obj, "b", 0.0))
+                        origin = str(getattr(bbox_obj, "coord_origin", "")).upper()
+                        page_no = getattr(prov, "page_no", 1)
+                        page_obj = pages.get(page_no) if isinstance(pages, dict) else None
+                        page_h = float(getattr(getattr(page_obj, "size", None), "height", 0.0) or 0.0)
+                        if "BOTTOMLEFT" in origin and page_h > 0:
+                            y1 = page_h - max(t_val, b_val)
+                            y2 = page_h - min(t_val, b_val)
+                        else:
+                            y1, y2 = min(t_val, b_val), max(t_val, b_val)
+                        boxes.append(
+                            {
+                                "text": txt,
+                                "bbox": [min(x1, x2), y1, max(x1, x2), y2],
+                                "polygon": _bbox_to_polygon(min(x1, x2), y1, max(x1, x2), y2),
+                                "coord_mode": "pixel",
+                                "score": None,
+                                "category": str(getattr(item, "label", "")),
+                            }
+                        )
+            except Exception:
+                pass
+            return md, boxes
 
         try:
-            text = await asyncio.to_thread(_run)
+            text, boxes = await asyncio.to_thread(_run)
             return OCRPagePrediction(
                 success=True,
                 text=text.strip(),
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                boxes=boxes,
             )
         except Exception as exc:
             return OCRPagePrediction(
@@ -634,7 +813,7 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
     ) -> OCRPagePrediction:
         start_t = time.perf_counter()
 
-        def _run() -> str:
+        def _run() -> tuple[str, list[dict[str, Any]]]:
             ocr = self._ensure_ocr()
             raw_results = ocr.predict(input=str(image_path))
             boxes: list[dict[str, Any]] = []
@@ -648,15 +827,44 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
                 for text, score, poly in zip(texts, scores, polys):
                     t = str(text).strip()
                     if t:
-                        boxes.append({"text": t, "score": float(score), "polygon": poly})
-            return join_reading_order_lines(boxes)
+                        poly_list = [[float(pt[0]), float(pt[1])] for pt in poly]
+                        xs = [pt[0] for pt in poly_list]
+                        ys = [pt[1] for pt in poly_list]
+                        boxes.append(
+                            {
+                                "text": t,
+                                "score": float(score),
+                                "polygon": poly_list,
+                                "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                                "coord_mode": "pixel",
+                                "category": "line",
+                            }
+                        )
+            ordered = sort_ocr_boxes_reading_order(boxes)
+            enriched_boxes: list[dict[str, Any]] = []
+            for ob in ordered:
+                pts = ob.get("polygon", [])
+                xs = [float(p[0]) for p in pts] if pts else [0.0]
+                ys = [float(p[1]) for p in pts] if pts else [0.0]
+                enriched_boxes.append(
+                    {
+                        "text": ob["text"],
+                        "score": ob.get("score"),
+                        "polygon": pts,
+                        "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                        "coord_mode": "pixel",
+                        "category": "line",
+                    }
+                )
+            return join_reading_order_lines(boxes), enriched_boxes
 
         try:
-            text = await asyncio.to_thread(_run)
+            text, boxes = await asyncio.to_thread(_run)
             return OCRPagePrediction(
                 success=True,
                 text=text.strip(),
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                boxes=boxes,
             )
         except Exception as exc:
             return OCRPagePrediction(

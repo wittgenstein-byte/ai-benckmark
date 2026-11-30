@@ -12,7 +12,7 @@ from pathlib import Path
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
 from ocr_benchmark.dataset import prepare_benchmark_dataset
 from ocr_benchmark.preflight import run_preflight_checks
-from ocr_benchmark.runner import run_ocr_suite
+from ocr_benchmark.runner import re_evaluate_run, run_ocr_suite
 from ocr_benchmark.ui.server import BenchmarkUIController, serve_ui
 
 
@@ -109,6 +109,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run non-destructive environment, vLLM CUDA, local OCR engine, memory, disk, and HF repo checks.",
     )
     parser.add_argument(
+        "--re-evaluate",
+        action="store_true",
+        help="Re-evaluate saved predictions.jsonl with Two-Track metrics and re-render annotated document diffs without re-running OCR inference.",
+    )
+    parser.add_argument(
         "--serve-ui",
         action="store_true",
         help="Launch the Web UI dashboard on --host:--port (default 127.0.0.1:8080).",
@@ -187,6 +192,27 @@ def main(argv: list[str] | None = None) -> int:
             f"[Dataset] Cached {len(samples)} human_verified pages "
             f"(from {manifest.get('total_human_verified_found', '?')} total) -> {bench_cfg.data_dir}"
         )
+        return 0
+
+    if args.re_evaluate:
+        target_names = [m.name for m in _select_models(args, models)] if (args.models or args.all_models) else None
+        summary = re_evaluate_run(
+            bench_config=bench_cfg,
+            run_id=args.run_id,
+            model_names=target_names,
+            configured_models=models,
+            save_diffs=bench_cfg.save_diff_images,
+        )
+        print(f"\n=== OCR Two-Track Re-Evaluation Complete: {summary['run_id']} ({summary['sample_size']} pages) ===")
+        for item in summary["results"]:
+            m = item["metrics"]
+            teds_s = f"{m['avg_teds'] * 100:5.1f}%" if m.get("avg_teds") is not None else "  N/A "
+            print(
+                f"  - {item['model']['name']:24s} | Acc: {m['char_accuracy_pct']:6.2f}% | "
+                f"CER: {m['micro_cer'] * 100:5.2f}% | WordF1: {float(m.get('micro_word_f1', 0.0)) * 100:5.2f}% | "
+                f"TEDS: {teds_s} | p95: {m['latency_p95_ms']:7.1f} ms"
+            )
+        print(f"Report: {summary['written'].get('report_md')}")
         return 0
 
     if args.serve_ui:

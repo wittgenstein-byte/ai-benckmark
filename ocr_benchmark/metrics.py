@@ -1,13 +1,20 @@
-"""Accuracy (CER, Char Accuracy, Thai WER, Edit Opcodes) and Speed (p95-only latency) metrics."""
+"""Two-Track Accuracy (Track 1: CER/WER/F1/Opcodes; Track 2: TEDS & Table Validity) and p95 Speed metrics."""
 
 from __future__ import annotations
 
 import difflib
 import math
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, fields
+from typing import Any
 
 from ocr_benchmark.normalize import normalize_thai_ocr_text
+from ocr_benchmark.table_parser import (
+    compute_teds_score,
+    extract_tables_and_segments,
+    flatten_document_for_eval,
+)
 
 Opcode = tuple[str, int, int, int, int]
 
@@ -188,9 +195,118 @@ def token_edit_distance(gt_tokens: list[str], pred_tokens: list[str]) -> int:
         return _dp_levenshtein_distance_only(gt_tokens, pred_tokens)
 
 
+def multiset_f1_scores(gt_items: list[str], pred_items: list[str]) -> tuple[float, float, float]:
+    """Compute order-invariant multiset `(precision, recall, f1)` via token Counter intersection."""
+    if not gt_items and not pred_items:
+        return 1.0, 1.0, 1.0
+    if not gt_items or not pred_items:
+        return 0.0, 0.0, 0.0
+    gt_cnt = Counter(gt_items)
+    pred_cnt = Counter(pred_items)
+    tp = sum((gt_cnt & pred_cnt).values())
+    if tp == 0:
+        return 0.0, 0.0, 0.0
+    prec = tp / len(pred_items)
+    rec = tp / len(gt_items)
+    f1 = (2.0 * prec * rec) / (prec + rec)
+    return prec, rec, f1
+
+
+def _nonspace_len(text: str) -> int:
+    return sum(1 for ch in text if not ch.isspace())
+
+
+def classify_relocated_opcodes(
+    gt_norm: str,
+    pred_norm: str,
+    opcodes: list[Opcode],
+    min_nonspace_chars: int = 4,
+) -> tuple[list[dict[str, str]], int]:
+    """Match deleted GT blocks against inserted Pred blocks to distinguish relocation from true omission."""
+    spans: list[dict[str, str]] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        gt_slice = gt_norm[i1:i2]
+        pred_slice = pred_norm[j1:j2]
+        if tag == "equal":
+            spans.append({"op": "equal", "gt": gt_slice, "pred": pred_slice})
+        elif tag == "delete":
+            spans.append({"op": "delete", "gt": gt_slice, "pred": ""})
+        elif tag == "insert":
+            spans.append({"op": "insert", "gt": "", "pred": pred_slice})
+        else:
+            spans.append({"op": "replace", "gt": gt_slice, "pred": pred_slice})
+
+    # Iteratively match longest common non-trivial substrings between unmatched delete & insert spans
+    for _ in range(64):
+        best_len = 0
+        best_pair: tuple[int, int, int, int, int] | None = None
+        del_indices = [idx for idx, sp in enumerate(spans) if sp["op"] == "delete" and _nonspace_len(sp["gt"]) >= min_nonspace_chars]
+        ins_indices = [idx for idx, sp in enumerate(spans) if sp["op"] == "insert" and _nonspace_len(sp["pred"]) >= min_nonspace_chars]
+        if not del_indices or not ins_indices:
+            break
+
+        for di in del_indices:
+            d_txt = spans[di]["gt"]
+            for ii in ins_indices:
+                i_txt = spans[ii]["pred"]
+                sm = difflib.SequenceMatcher(None, d_txt, i_txt, autojunk=False)
+                match = sm.find_longest_match(0, len(d_txt), 0, len(i_txt))
+                if match.size == 0:
+                    continue
+                sub = d_txt[match.a : match.a + match.size]
+                # Trim leading/trailing whitespace on the matched piece so only real text is counted
+                l_trim = len(sub) - len(sub.lstrip())
+                r_trim = len(sub) - len(sub.rstrip())
+                core_len = match.size - l_trim - r_trim
+                if core_len <= 0:
+                    continue
+                core = d_txt[match.a + l_trim : match.a + match.size - r_trim]
+                if _nonspace_len(core) >= min_nonspace_chars and len(core) > best_len:
+                    best_len = len(core)
+                    best_pair = (di, match.a + l_trim, ii, match.b + l_trim, len(core))
+
+        if best_pair is None:
+            break
+
+        di, d_start, ii, i_start, m_len = best_pair
+        d_sp = spans[di]
+        i_sp = spans[ii]
+        d_txt = d_sp["gt"]
+        i_txt = i_sp["pred"]
+
+        d_rep: list[dict[str, str]] = []
+        if d_start > 0:
+            d_rep.append({"op": "delete", "gt": d_txt[:d_start], "pred": ""})
+        d_rep.append({"op": "relocated_del", "gt": d_txt[d_start : d_start + m_len], "pred": ""})
+        if d_start + m_len < len(d_txt):
+            d_rep.append({"op": "delete", "gt": d_txt[d_start + m_len :], "pred": ""})
+
+        i_rep: list[dict[str, str]] = []
+        if i_start > 0:
+            i_rep.append({"op": "insert", "gt": "", "pred": i_txt[:i_start]})
+        i_rep.append({"op": "relocated_ins", "gt": "", "pred": i_txt[i_start : i_start + m_len]})
+        if i_start + m_len < len(i_txt):
+            i_rep.append({"op": "insert", "gt": "", "pred": i_txt[i_start + m_len :]})
+
+        # Replace higher index first so lower index remains valid
+        if ii > di:
+            spans[ii : ii + 1] = i_rep
+            spans[di : di + 1] = d_rep
+        else:
+            spans[di : di + 1] = d_rep
+            spans[ii : ii + 1] = i_rep
+
+    has_reloc = any(sp["op"] == "relocated_del" for sp in spans)
+    relocated_chars = sum(len(sp["gt"]) for sp in spans if sp["op"] == "relocated_del")
+    if has_reloc:
+        # Whitespace-only delete residues next to relocated blocks are boundary spaces, not true deletions
+        relocated_chars += sum(len(sp["gt"]) for sp in spans if sp["op"] == "delete" and not sp["gt"].strip())
+    return spans, relocated_chars
+
+
 @dataclass
 class PageEvalMetrics:
-    """Per-page OCR accuracy and inference latency telemetry."""
+    """Per-page Two-Track OCR accuracy and inference latency telemetry."""
 
     doc_id: str
     config_name: str
@@ -214,11 +330,38 @@ class PageEvalMetrics:
     output_tokens: int = 0
     success: bool = True
     error: str | None = None
+    # Track 1 extensions (order-invariant F1 & relocation-aware deletion breakdown)
+    char_precision: float = 1.0
+    char_recall: float = 1.0
+    char_f1: float = 1.0
+    word_precision: float = 1.0
+    word_recall: float = 1.0
+    word_f1: float = 1.0
+    pred_words: int = 0
+    true_deletions: int = 0
+    relocated_chars: int = 0
+    table_order_mode: str = "none"
+    # Track 2 extensions (table structure TEDS & validity)
+    has_gt_table: bool = False
+    pred_table_count: int = 0
+    pred_table_valid: bool | None = None
+    pred_table_cells: int = 0
+    teds: float | None = None
+    teds_struct: float | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PageEvalMetrics":
+        """Safely construct PageEvalMetrics from legacy or current checkpoint dicts."""
+        valid_keys = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid_keys}
+        if "true_deletions" not in filtered and "deletions" in filtered:
+            filtered["true_deletions"] = int(filtered["deletions"])
+        return cls(**filtered)
 
 
 @dataclass
 class ModelAggregateMetrics:
-    """Aggregate accuracy, p95-only latency, throughput, and ephemeral disk metrics."""
+    """Aggregate Two-Track accuracy, p95-only latency, throughput, and ephemeral disk metrics."""
 
     evaluated_pages: int
     succeeded_pages: int
@@ -252,6 +395,16 @@ class ModelAggregateMetrics:
     model_disk_gb: float
     purged_freed_gb: float
     weights_purged: bool
+    # Two-Track aggregate extensions
+    micro_char_f1: float = 0.0
+    micro_word_f1: float = 0.0
+    total_true_deletions: int = 0
+    total_relocated_chars: int = 0
+    gt_table_pages: int = 0
+    avg_teds: float | None = None
+    avg_teds_struct: float | None = None
+    pages_with_pred_tables: int = 0
+    table_parse_validity_pct: float | None = None
 
 
 def evaluate_page(
@@ -265,12 +418,19 @@ def evaluate_page(
     output_tokens: int = 0,
     success: bool = True,
     error: str | None = None,
+    gt_table_raw: str = "",
 ) -> tuple[PageEvalMetrics, str, str, list[Opcode]]:
-    """Evaluate a single page and return metrics + normalized texts + alignment opcodes."""
+    """Evaluate a single page across Track 1 (Text) and Track 2 (Table TEDS) and return metrics + opcodes."""
     gt_norm = normalize_thai_ocr_text(gt_raw, strip_markup=True)
-    pred_norm = normalize_thai_ocr_text(pred_raw, strip_markup=True) if success else ""
+    if success:
+        pred_norm, table_order_mode = flatten_document_for_eval(pred_raw, gt_norm=gt_norm)
+    else:
+        pred_norm, table_order_mode = "", "none"
 
     edits, dels, ins, subs, opcodes = char_edit_distance_and_opcodes(gt_norm, pred_norm)
+    _, relocated_chars = classify_relocated_opcodes(gt_norm, pred_norm, opcodes)
+    relocated_chars = min(dels, relocated_chars)
+    true_deletions = max(0, dels - relocated_chars)
 
     gt_raw_clean = normalize_thai_ocr_text(gt_raw, strip_markup=False)
     pred_raw_clean = normalize_thai_ocr_text(pred_raw, strip_markup=False) if success else ""
@@ -279,7 +439,11 @@ def evaluate_page(
 
         raw_edits = int(Levenshtein.distance(gt_raw_clean, pred_raw_clean))
     except ImportError:
-        raw_edits = _dp_levenshtein_distance_only(gt_raw_clean, pred_raw_clean) if len(gt_raw_clean) * len(pred_raw_clean) <= 2_500_000 else edits
+        raw_edits = (
+            _dp_levenshtein_distance_only(gt_raw_clean, pred_raw_clean)
+            if len(gt_raw_clean) * len(pred_raw_clean) <= 2_500_000
+            else edits
+        )
 
     gt_len = len(gt_norm)
     pred_len = len(pred_norm)
@@ -287,13 +451,30 @@ def evaluate_page(
     raw_cer = raw_edits / max(len(gt_raw_clean), 1)
     char_acc = max(0.0, (1.0 - (edits / max(gt_len, pred_len, 1))) * 100.0)
 
+    gt_nonspace = [c for c in gt_norm if not c.isspace()]
+    pred_nonspace = [c for c in pred_norm if not c.isspace()]
+    c_prec, c_rec, c_f1 = multiset_f1_scores(gt_nonspace, pred_nonspace)
+
     gt_tokens = tokenize_thai_words(gt_norm)
     pred_tokens = tokenize_thai_words(pred_norm)
     w_edits = token_edit_distance(gt_tokens, pred_tokens)
     thai_wer = w_edits / max(len(gt_tokens), 1)
+    w_prec, w_rec, w_f1 = multiset_f1_scores(gt_tokens, pred_tokens)
 
     completeness = (pred_len / gt_len) if gt_len > 0 else 1.0
     recall_warning = (not success) or (gt_len >= 20 and completeness < 0.85)
+
+    # Track 2: Table Structure Extraction & Conditional TEDS
+    _, pred_tables = extract_tables_and_segments(pred_raw) if success else ([], [])
+    _, gt_tables = extract_tables_and_segments(gt_table_raw or gt_raw)
+    has_gt_table = len(gt_tables) > 0
+    pred_table_count = len(pred_tables)
+    pred_table_cells = sum(t.cell_count for t in pred_tables)
+    pred_table_valid = all(t.is_valid for t in pred_tables) if pred_tables else None
+    if has_gt_table:
+        teds_val, teds_struct_val = compute_teds_score(gt_tables, pred_tables)
+    else:
+        teds_val, teds_struct_val = None, None
 
     metrics = PageEvalMetrics(
         doc_id=doc_id,
@@ -318,6 +499,22 @@ def evaluate_page(
         output_tokens=output_tokens,
         success=success,
         error=error,
+        char_precision=c_prec,
+        char_recall=c_rec,
+        char_f1=c_f1,
+        word_precision=w_prec,
+        word_recall=w_rec,
+        word_f1=w_f1,
+        pred_words=len(pred_tokens),
+        true_deletions=true_deletions,
+        relocated_chars=relocated_chars,
+        table_order_mode=table_order_mode,
+        has_gt_table=has_gt_table,
+        pred_table_count=pred_table_count,
+        pred_table_valid=pred_table_valid,
+        pred_table_cells=pred_table_cells,
+        teds=teds_val,
+        teds_struct=teds_struct_val,
     )
     return metrics, gt_norm, pred_norm, opcodes
 
@@ -331,7 +528,7 @@ def aggregate_model_metrics(
     purged_freed_gb: float = 0.0,
     weights_purged: bool = False,
 ) -> ModelAggregateMetrics:
-    """Aggregate per-page evaluations into leaderboard-ready accuracy and p95-only speed metrics."""
+    """Aggregate per-page Two-Track evaluations into leaderboard-ready accuracy and p95-only speed metrics."""
     n = len(pages)
     succeeded = [p for p in pages if p.success]
     failed_count = n - len(succeeded)
@@ -344,6 +541,8 @@ def aggregate_model_metrics(
     total_subs = sum(p.substitutions for p in pages)
     total_word_edits = sum(p.word_edits for p in pages)
     total_gt_words = sum(p.gt_words for p in pages)
+    total_true_dels = sum(p.true_deletions for p in pages)
+    total_reloc = sum(p.relocated_chars for p in pages)
 
     micro_cer = total_edits / max(total_gt_chars, 1)
     macro_cer = (sum(p.cer for p in pages) / n) if n else 0.0
@@ -356,6 +555,38 @@ def aggregate_model_metrics(
     micro_thai_wer = total_word_edits / max(total_gt_words, 1)
     avg_completeness = (sum(p.completeness_ratio for p in pages) / n) if n else 0.0
     recall_warning_pages = sum(1 for p in pages if p.recall_warning)
+
+    # Corpus-level micro F1 for characters and Thai words
+    char_tp = sum(p.char_recall * p.gt_chars for p in pages)
+    char_rec = char_tp / max(total_gt_chars, 1)
+    char_prec = sum(p.char_precision * p.pred_chars for p in pages) / max(total_pred_chars, 1)
+    micro_char_f1 = (2.0 * char_prec * char_rec / (char_prec + char_rec)) if (char_prec + char_rec) > 0 else 0.0
+
+    total_pred_words = sum(p.pred_words for p in pages)
+    word_tp = sum(p.word_recall * p.gt_words for p in pages)
+    if total_gt_words > 0 and total_pred_words > 0:
+        w_rec = word_tp / total_gt_words
+        w_prec = sum(p.word_precision * p.pred_words for p in pages) / total_pred_words
+        micro_word_f1 = (2.0 * w_prec * w_rec / (w_prec + w_rec)) if (w_prec + w_rec) > 0 else 0.0
+    elif n > 0:
+        micro_word_f1 = sum(p.word_f1 for p in pages) / n
+    else:
+        micro_word_f1 = 0.0
+
+    # Track 2: Conditional TEDS & Table Parse Validity
+    teds_pages = [p for p in pages if p.teds is not None]
+    gt_table_pages = len(teds_pages)
+    avg_teds = (sum(float(p.teds) for p in teds_pages) / gt_table_pages) if gt_table_pages else None
+    teds_s_vals = [float(p.teds_struct) for p in teds_pages if p.teds_struct is not None]
+    avg_teds_struct = (sum(teds_s_vals) / len(teds_s_vals)) if teds_s_vals else None
+
+    pred_tbl_pages = [p for p in pages if p.pred_table_count > 0]
+    pages_with_pred_tables = len(pred_tbl_pages)
+    table_parse_validity_pct = (
+        (100.0 * sum(1 for p in pred_tbl_pages if p.pred_table_valid is True) / pages_with_pred_tables)
+        if pages_with_pred_tables > 0
+        else None
+    )
 
     latencies_ms = [p.latency_ms for p in succeeded] if succeeded else [p.latency_ms for p in pages]
     latency_p95_ms = percentile_95(latencies_ms)
@@ -405,4 +636,13 @@ def aggregate_model_metrics(
         model_disk_gb=model_disk_gb,
         purged_freed_gb=purged_freed_gb,
         weights_purged=weights_purged,
+        micro_char_f1=micro_char_f1,
+        micro_word_f1=micro_word_f1,
+        total_true_deletions=total_true_dels,
+        total_relocated_chars=total_reloc,
+        gt_table_pages=gt_table_pages,
+        avg_teds=avg_teds,
+        avg_teds_struct=avg_teds_struct,
+        pages_with_pred_tables=pages_with_pred_tables,
+        table_parse_validity_pct=table_parse_validity_pct,
     )

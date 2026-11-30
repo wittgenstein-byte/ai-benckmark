@@ -98,7 +98,7 @@ class CheckpointManager:
         status: str = "checkpoint",
     ) -> dict[str, Any]:
         """Compute interim accuracy/p95-latency snapshot and persist to checkpoints.json."""
-        page_metrics = [PageEvalMetrics(**r["metrics"]) for r in records]
+        page_metrics = [PageEvalMetrics.from_dict(r["metrics"]) for r in records]
         agg = aggregate_model_metrics(page_metrics, total_inference_s=max(elapsed_s, 1e-3))
 
         existing = self.load_checkpoints()
@@ -110,6 +110,7 @@ class CheckpointManager:
             "total_pages": total_pages,
             "interim_micro_cer": round(agg.micro_cer, 6),
             "interim_char_acc_pct": round(agg.char_accuracy_pct, 2),
+            "interim_word_f1": round(agg.micro_word_f1, 6),
             "interim_latency_p95_ms": round(agg.latency_p95_ms, 2),
             "timestamp_utc": _utc_now(),
         }
@@ -157,7 +158,9 @@ def record_model_commit(
         "succeeded_pages": agg.succeeded_pages,
         "micro_cer": round(agg.micro_cer, 6),
         "char_accuracy_pct": round(agg.char_accuracy_pct, 2),
+        "micro_word_f1": round(agg.micro_word_f1, 6),
         "micro_thai_wer": round(agg.micro_thai_wer, 6),
+        "avg_teds": round(agg.avg_teds, 6) if agg.avg_teds is not None else None,
         "latency_p95_ms": round(agg.latency_p95_ms, 2),
         "pages_per_day": round(agg.pages_per_day, 1),
         "model_disk_gb": round(agg.model_disk_gb, 3),

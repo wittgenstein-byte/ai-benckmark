@@ -31,9 +31,15 @@ from ocr_benchmark.metrics import (
     evaluate_page,
 )
 from ocr_benchmark.normalize import normalize_thai_ocr_text
-from ocr_benchmark.runner import run_ocr_suite
+from ocr_benchmark.runner import re_evaluate_run, run_ocr_suite
+from ocr_benchmark.table_parser import compute_teds_score, extract_tables_and_segments, flatten_document_for_eval
 from ocr_benchmark.ui.server import BenchmarkUIController, create_stdlib_http_server
-from ocr_benchmark.visualizer import populate_worst_k_images, render_page_diff_artifacts
+from ocr_benchmark.visualizer import build_diff_spans, populate_worst_k_images, render_page_diff_artifacts, sanitize_slug
+
+
+def _urlopen_local(url_or_req, timeout: float = 5.0):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(url_or_req, timeout=timeout)
 
 
 class TestOCRConfig(unittest.TestCase):
@@ -279,32 +285,37 @@ class TestDiffImagesCheckpointResumePurgeAndUI(unittest.TestCase):
             try:
                 port = server.server_address[1]
                 base = f"http://127.0.0.1:{port}"
-                html_home = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                html_home = _urlopen_local(f"{base}/").read().decode("utf-8")
                 self.assertIn("Thai Government OCR Benchmark", html_home)
 
-                status_data = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+                status_data = json.loads(_urlopen_local(f"{base}/api/status").read().decode("utf-8"))
                 self.assertEqual(status_data["active_run_id"], "run_paused_check")
 
-                lb_api = json.loads(urllib.request.urlopen(f"{base}/api/leaderboard").read().decode("utf-8"))
+                lb_api = json.loads(_urlopen_local(f"{base}/api/leaderboard").read().decode("utf-8"))
                 self.assertEqual(len(lb_api["models"]), 2)
 
-                commits_api = json.loads(urllib.request.urlopen(f"{base}/api/commits").read().decode("utf-8"))
+                commits_api = json.loads(_urlopen_local(f"{base}/api/commits").read().decode("utf-8"))
                 self.assertEqual(len(commits_api["commits"]), 2)
 
                 pages_api = json.loads(
-                    urllib.request.urlopen(f"{base}/api/pages?model=tesseract5-tha&filter=worst_10").read().decode("utf-8")
+                    _urlopen_local(f"{base}/api/pages?model=tesseract5-tha&filter=worst_10").read().decode("utf-8")
                 )
                 self.assertEqual(len(pages_api["pages"]), 6)
                 first_doc = pages_api["pages"][0]["doc_id"]
 
                 diff_api = json.loads(
-                    urllib.request.urlopen(f"{base}/api/pages/{first_doc}/diff?model=tesseract5-tha").read().decode("utf-8")
+                    _urlopen_local(f"{base}/api/pages/{first_doc}/diff?model=tesseract5-tha").read().decode("utf-8")
                 )
                 self.assertIn("spans", diff_api)
+                self.assertIn("annotated_image_url", diff_api)
                 media_url = diff_api["diff_image_url"]
                 self.assertTrue(media_url.startswith("/api/media/"))
-                png_bytes = urllib.request.urlopen(f"{base}{media_url}").read()
+                png_bytes = _urlopen_local(f"{base}{media_url}").read()
                 self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+                ann_url = diff_api["annotated_image_url"]
+                self.assertTrue(ann_url.startswith("/api/media/"))
+                ann_bytes = _urlopen_local(f"{base}{ann_url}").read()
+                self.assertTrue(ann_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
             finally:
                 server.shutdown()
                 server.server_close()
@@ -403,22 +414,22 @@ class TestSecurityHardening(unittest.TestCase):
             t.start()
             try:
                 base = f"http://127.0.0.1:{server.server_address[1]}"
-                auth_chk = json.loads(urllib.request.urlopen(f"{base}/api/auth-check").read().decode("utf-8"))
+                auth_chk = json.loads(_urlopen_local(f"{base}/api/auth-check").read().decode("utf-8"))
                 self.assertTrue(auth_chk["auth_required"])
 
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"{base}/api/status")
+                    _urlopen_local(f"{base}/api/status")
                 self.assertEqual(ctx.exception.code, 401)
 
                 req = urllib.request.Request(f"{base}/api/status", headers={"X-UI-Token": "secret-test-token"})
-                ok_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                ok_data = json.loads(_urlopen_local(req).read().decode("utf-8"))
                 self.assertIn("models", ok_data)
                 with (
                     patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value={"ok": True, "detail": "CUDA OK"}),
                     patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
                 ):
                     pf_req = urllib.request.Request(f"{base}/api/preflight", headers={"X-UI-Token": "secret-test-token"})
-                    pf_data = json.loads(urllib.request.urlopen(pf_req).read().decode("utf-8"))
+                    pf_data = json.loads(_urlopen_local(pf_req).read().decode("utf-8"))
                     self.assertIn("models", pf_data)
                     self.assertIn("vllm_docker", pf_data)
             finally:
@@ -613,6 +624,236 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("RuntimeError", res["detail"])
             self.assertIn("torchvision::nms", res["detail"])
+
+
+class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
+    def test_latex_table_cell_merging_and_adaptive_grid_order(self) -> None:
+        latex_pred = r"""
+\begin{tabular}{|c|p{6cm}|c|}
+\hline
+1. & \textbf{กลไกการรองรับ} & 1 หลักสูตร \\
+   & ทักษะด้านดิจิทัลที่มีมาตรฐาน & \\
+\hline
+2. & การพัฒนาบุคลากรภาครัฐ & 500 คน \\
+\hline
+\end{tabular}
+"""
+        gt_row_major = "1. กลไกการรองรับทักษะด้านดิจิทัลที่มีมาตรฐาน 1 หลักสูตร 2. การพัฒนาบุคลากรภาครัฐ 500 คน"
+        gt_col_major = "1. 2. กลไกการรองรับทักษะด้านดิจิทัลที่มีมาตรฐาน การพัฒนาบุคลากรภาครัฐ 1 หลักสูตร 500 คน"
+
+        pm_row, _, pred_row_norm, _ = evaluate_page("doc_tbl_row", "tables", gt_row_major, latex_pred, latency_ms=50.0)
+        self.assertAlmostEqual(pm_row.cer, 0.0, places=5)
+        self.assertAlmostEqual(pm_row.word_f1, 1.0, places=5)
+        self.assertEqual(pm_row.table_order_mode, "row_major")
+        self.assertEqual(pm_row.pred_table_count, 1)
+        self.assertTrue(pm_row.pred_table_valid)
+        self.assertIsNone(pm_row.teds)  # Flat GT -> Conditional TEDS is N/A
+        self.assertEqual(pred_row_norm, gt_row_major)
+
+        pm_col, _, pred_col_norm, _ = evaluate_page("doc_tbl_col", "tables", gt_col_major, latex_pred, latency_ms=50.0)
+        self.assertAlmostEqual(pm_col.cer, 0.0, places=5)
+        self.assertAlmostEqual(pm_col.word_f1, 1.0, places=5)
+        self.assertEqual(pm_col.table_order_mode, "col_major")
+        self.assertEqual(pred_col_norm, gt_col_major)
+
+    def test_latex_multirow_multicolumn_and_escaped_symbols(self) -> None:
+        latex_pred = r"""
+\begin{table}[ht]
+\centering
+\begin{tabular}{|c|l|c|}
+\toprule
+\multicolumn{2}{|c|}{รายการ \& งบประมาณ 100\%} & จำนวน \\
+\midrule
+\multirow{2}{*}{หมวด 1} & ค่าใช้จ่ายดำเนินงาน & 1,000 \\
+ & ค่าวัสดุสำนักงาน & 500 \\
+\bottomrule
+\end{tabular}
+\end{table}
+"""
+        cleaned = normalize_thai_ocr_text(latex_pred, strip_markup=True)
+        self.assertEqual(cleaned, "รายการ & งบประมาณ 100% จำนวน หมวด 1 ค่าใช้จ่ายดำเนินงาน 1,000 ค่าวัสดุสำนักงาน 500")
+        _, tables = extract_tables_and_segments(latex_pred)
+        self.assertEqual(len(tables), 1)
+        self.assertTrue(tables[0].is_valid)
+        html_out = tables[0].to_canonical_html()
+        self.assertIn('colspan="2"', html_out)
+        self.assertIn('rowspan="2"', html_out)
+
+    def test_relocated_span_not_flagged_as_true_deletion(self) -> None:
+        gt = "ส่วนหัวเอกสารราชการ รายละเอียดเนื้อหาสำคัญท้ายตาราง"
+        pred = "รายละเอียดเนื้อหาสำคัญท้ายตาราง ส่วนหัวเอกสารราชการ"
+        pm, gt_n, pred_n, opcodes = evaluate_page("doc_reloc", "forms", gt, pred, latency_ms=40.0)
+        self.assertAlmostEqual(pm.word_f1, 1.0, places=4)
+        self.assertEqual(pm.true_deletions, 0)
+        self.assertGreater(pm.relocated_chars, 0)
+
+        spans = build_diff_spans(gt_n, pred_n, opcodes)
+        self.assertTrue(any(sp["op"] == "relocated_del" for sp in spans))
+        self.assertTrue(any(sp["op"] == "relocated_ins" for sp in spans))
+        self.assertFalse(any(sp["op"] == "delete" and sp["gt"].strip() for sp in spans))
+
+    def test_teds_and_teds_struct(self) -> None:
+        latex_tbl = r"""
+\begin{tabular}{|l|c|}
+\hline
+หัวข้อ & จำนวน \\
+\hline
+รายการ ก & 10 \\
+\hline
+\end{tabular}
+"""
+        html_exact = "<table><tr><th>หัวข้อ</th><th>จำนวน</th></tr><tr><td>รายการ ก</td><td>10</td></tr></table>"
+        html_diff_text = "<table><tr><th>หัวข้อ</th><th>จำนวน</th></tr><tr><td>รายการ ข</td><td>99</td></tr></table>"
+        html_diff_struct = "<table><tr><td>หัวข้อ</td></tr><tr><td>รายการ ก</td></tr></table>"
+
+        _, t_latex = extract_tables_and_segments(latex_tbl)
+        _, t_exact = extract_tables_and_segments(html_exact)
+        _, t_diff_txt = extract_tables_and_segments(html_diff_text)
+        _, t_diff_str = extract_tables_and_segments(html_diff_struct)
+
+        teds_eq, teds_s_eq = compute_teds_score(t_exact, t_latex)
+        self.assertAlmostEqual(teds_eq, 1.0, places=5)
+        self.assertAlmostEqual(teds_s_eq, 1.0, places=5)
+
+        teds_dt, teds_s_dt = compute_teds_score(t_diff_txt, t_latex)
+        self.assertAlmostEqual(teds_s_dt, 1.0, places=5)
+        self.assertLess(teds_dt, 1.0)
+        self.assertGreater(teds_dt, 0.5)
+
+        teds_ds, teds_s_ds = compute_teds_score(t_diff_str, t_latex)
+        self.assertLess(teds_s_ds, 1.0)
+        self.assertLess(teds_ds, 1.0)
+
+    def test_document_bbox_overlay_and_offline_reevaluate_cli(self) -> None:
+        from ocr_benchmark._png import decode_png_rgb, encode_rgb_png
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            run_dir = tmp_path / "out" / "run_legacy_reeval"
+            model_dir = run_dir / "models" / "openthai-ocr-md-2.1"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            img_path = tmp_path / "sample_doc.png"
+
+            # Draw synthetic 600x400 white document PNG with dark text bars & an angled stamp strip
+            img_w, img_h = 600, 400
+            rgb = bytearray(bytes((255, 255, 255)) * (img_w * img_h))
+            for y in range(40, 68):
+                for x in range(40, 260):
+                    rgb[(y * img_w + x) * 3 : (y * img_w + x) * 3 + 3] = b"\x14\x14\x14"
+            for y in range(100, 128):
+                for x in range(40, 320):
+                    rgb[(y * img_w + x) * 3 : (y * img_w + x) * 3 + 3] = b"\x14\x14\x14"
+            for y in range(160, 188):
+                for x in range(40, 280):
+                    rgb[(y * img_w + x) * 3 : (y * img_w + x) * 3 + 3] = b"\x14\x14\x14"
+            for x in range(350, 520):
+                y_center = int(275 - (x - 350) * 0.18)
+                for y in range(y_center - 12, y_center + 12):
+                    rgb[(y * img_w + x) * 3 : (y * img_w + x) * 3 + 3] = b"\x1e\x1e\x1e"
+            img_path.write_bytes(encode_rgb_png(img_w, img_h, rgb))
+
+            gt_text = "ประกาศกระทรวงดิจิทัล กลไกการรองรับทักษะด้านดิจิทัลที่มีมาตรฐาน 1 หลักสูตร"
+            pred_latex = (
+                "ประกาศกระทรวงดิจิทัล\n"
+                "\\begin{tabular}{|l|c|}\n\\hline\n"
+                "กลไกการรองรับ & 1 หลักสูตร \\\\\n"
+                "ทักษะด้านดิจิทัลที่มีมาตรฐาน & \\\\\n"
+                "\\hline\n\\end{tabular}"
+            )
+
+            # 1. Test native box overlay + rotated polygon rendering
+            pm_ok, gt_n, pred_n, ops = evaluate_page("doc_001", "tables", gt_text, pred_latex, latency_ms=110.0)
+            native_boxes = [
+                {"text": "ประกาศกระทรวงดิจิทัล", "bbox": [40, 40, 260, 68], "coord_mode": "pixel"},
+                {"text": "กลไกการรองรับทักษะด้านดิจิทัลที่มีมาตรฐาน", "bbox": [40, 100, 320, 128], "coord_mode": "pixel"},
+                {"text": "อ่านผิดบางคำ", "polygon": [[350, 260], [520, 230], [526, 260], [356, 290]], "coord_mode": "pixel"},
+            ]
+            art_native = render_page_diff_artifacts(
+                run_dir=run_dir,
+                model_name="openthai-ocr-md-2.1",
+                sample_index=0,
+                source_image_path=img_path,
+                page_metrics=pm_ok,
+                gt_raw=gt_text,
+                pred_raw=pred_latex,
+                gt_norm=gt_n,
+                pred_norm=pred_n,
+                opcodes=ops,
+                pred_boxes=native_boxes,
+            )
+            self.assertTrue(art_native["annotated_path"].exists())
+            self.assertTrue(art_native["png_path"].exists())
+            decoded = decode_png_rgb(art_native["annotated_path"])
+            self.assertIsNotNone(decoded)
+            _, _, ann_rgb = decoded  # type: ignore[misc]
+            has_green = False
+            has_red = False
+            for idx in range(0, len(ann_rgb), 3):
+                r, g, b = ann_rgb[idx], ann_rgb[idx + 1], ann_rgb[idx + 2]
+                if g > r + 40 and g > b + 40:
+                    has_green = True
+                if r > g + 40 and r > b + 40:
+                    has_red = True
+                if has_green and has_red:
+                    break
+            self.assertTrue(has_green and has_red)
+
+            # 2. Simulate legacy predictions.jsonl (inflated CER & missing new Track 1/2 fields) and run --re-evaluate
+            legacy_rec = {
+                "sample_index": 0,
+                "doc_id": "doc_001",
+                "config_name": "tables",
+                "image_path": str(img_path),
+                "ground_truth": gt_text,
+                "prediction": pred_latex,
+                "gt_norm": gt_text,
+                "pred_norm": pred_latex,
+                "metrics": {
+                    "doc_id": "doc_001",
+                    "config_name": "tables",
+                    "gt_chars": len(gt_text),
+                    "pred_chars": len(pred_latex),
+                    "char_edits": 45,
+                    "deletions": 20,
+                    "insertions": 45,
+                    "substitutions": 0,
+                    "cer": 0.65,
+                    "raw_cer": 0.65,
+                    "char_accuracy_pct": 35.0,
+                    "thai_wer": 0.60,
+                    "word_edits": 6,
+                    "gt_words": 10,
+                    "completeness_ratio": 1.4,
+                    "recall_warning": False,
+                    "latency_ms": 110.0,
+                    "success": True,
+                },
+            }
+            (model_dir / "predictions.jsonl").write_text(json.dumps(legacy_rec, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            bench_cfg = OCRBenchmarkConfig(
+                data_dir=str(tmp_path / "data"),
+                output_dir=str(tmp_path / "out"),
+                save_diff_images=True,
+                worst_k_images=2,
+            )
+            res = re_evaluate_run(bench_cfg, run_id="run_legacy_reeval")
+            self.assertEqual(res["models_re_evaluated"], ["openthai-ocr-md-2.1"])
+            m_out = res["results"][0]["metrics"]
+            self.assertAlmostEqual(m_out["micro_cer"], 0.0, places=5)
+            self.assertAlmostEqual(m_out["micro_word_f1"], 1.0, places=5)
+            self.assertEqual(m_out["total_true_deletions"], 0)
+            self.assertIsNone(m_out["avg_teds"])
+            self.assertAlmostEqual(m_out["table_parse_validity_pct"], 100.0, places=1)
+
+            report_txt = (run_dir / "benchmark_report.md").read_text(encoding="utf-8")
+            self.assertIn("แกนที่ 1", report_txt)
+            self.assertIn("แกนที่ 2", report_txt)
+            self.assertIn("Word F1", report_txt)
+            self.assertIn("TEDS", report_txt)
+            safe_slug = sanitize_slug("openthai-ocr-md-2.1")
+            self.assertTrue((run_dir / "diff_images" / safe_slug / "annotated_pages").is_dir())
+            self.assertTrue((run_dir / "diff_images" / safe_slug / "worst_10").is_dir())
 
 
 if __name__ == "__main__":

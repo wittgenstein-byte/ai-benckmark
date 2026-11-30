@@ -173,9 +173,13 @@
   .op-eq { color: #14532d; }
   .op-del { background: #fecaca; color: #991b1b; padding: 1px 3px; border-radius: 3px; }
   .op-del-pill { background: #fee2e2; color: #b91c1c; border: 1px dashed #ef4444; padding: 0 4px; border-radius: 4px; font-size: 0.85em; }
+  .op-reloc { background: #dbeafe; color: #1e40af; padding: 1px 3px; border-radius: 3px; }
+  .op-reloc-pill { background: #eff6ff; color: #1d4ed8; border: 1px dashed #3b82f6; padding: 0 4px; border-radius: 4px; font-size: 0.85em; }
   .op-sub { background: #fed7aa; color: #9a3412; padding: 1px 3px; border-radius: 3px; }
   .op-ins { background: #fef08a; color: #854d0e; padding: 1px 3px; border-radius: 3px; }
   .diff-png { max-width: 100%; border: 1px solid var(--border); border-radius: 8px; margin-top: 10px; }
+  .doc-overlay-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 1050px) { .doc-overlay-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -204,6 +208,7 @@
   <button class="primary" onclick="startRun()">Start New Run</button>
   <button class="warn" onclick="pauseRun()">Pause</button>
   <button class="good" onclick="resumeRun()">Resume Checkpoint</button>
+  <button onclick="reEvaluateRun()" title="คำนวณคะแนน 2 แกน (Flat Text F1/CER + TEDS) และวาดกรอบสีบนภาพเอกสารใหม่จากผลเดิม">Re-evaluate (2-Track + กรอบสี)</button>
   <button onclick="runPreflight()" title="ตรวจสอบ CUDA, HF Repo, Disk และ RAM ก่อนเริ่มรัน">Pre-Flight Check</button>
   <button onclick="promptUiToken()" title="ตั้งค่า OCR_UI_TOKEN">UI Token</button>
   <span id="runStateText" style="color:var(--muted);font-size:0.86rem;margin-left:auto;">Idle</span>
@@ -235,9 +240,12 @@
           <th>โมเดล</th>
           <th class="num">CER (%)</th>
           <th class="num">Char Acc (%)</th>
+          <th class="num">Word F1 (%)</th>
           <th class="num">Thai WER (%)</th>
-          <th class="num">ตกหล่น (Del)</th>
+          <th class="num">ตกหล่นจริง</th>
+          <th class="num">สลับตำแหน่ง</th>
           <th class="num">อ่านเพี้ยน (Sub)</th>
+          <th class="num">TEDS / Table Valid</th>
           <th class="num">Latency p95 (ms)</th>
           <th class="num">TTFT p95 (ms)</th>
           <th class="num">Pages / Min</th>
@@ -409,15 +417,24 @@ async function loadLeaderboard() {
   const models = data.models || [];
   models.forEach((item, idx) => {
     const m = item.metrics;
+    const wordF1 = ((m.micro_word_f1 ?? 0) * 100).toFixed(2);
+    const trueDel = m.total_true_deletions ?? m.total_deletions;
+    const relocCh = m.total_relocated_chars ?? 0;
+    const tedsTxt = m.avg_teds != null
+      ? `${(m.avg_teds * 100).toFixed(1)}% TEDS`
+      : (m.table_parse_validity_pct != null ? `N/A (${m.table_parse_validity_pct.toFixed(0)}% valid)` : 'N/A (Flat GT)');
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${idx + 1}</td>
       <td><strong>${item.model.name}</strong></td>
       <td class="num">${(m.micro_cer * 100).toFixed(2)}%</td>
       <td class="num"><strong>${m.char_accuracy_pct.toFixed(2)}%</strong></td>
+      <td class="num"><strong>${wordF1}%</strong></td>
       <td class="num">${(m.micro_thai_wer * 100).toFixed(2)}%</td>
-      <td class="num">${m.total_deletions}</td>
+      <td class="num">${trueDel}</td>
+      <td class="num">${relocCh}</td>
       <td class="num">${m.total_substitutions}</td>
+      <td class="num">${tedsTxt}</td>
       <td class="num"><strong>${m.latency_p95_ms.toFixed(1)}</strong></td>
       <td class="num">${m.ttft_p95_ms != null ? m.ttft_p95_ms.toFixed(1) : '-'}</td>
       <td class="num">${m.pages_per_min.toFixed(1)}</td>
@@ -488,11 +505,19 @@ async function loadPages() {
   for (const p of (data.pages || [])) {
     const el = document.createElement('div');
     el.className = 'page-item';
+    const td = p.true_deletions ?? p.deletions;
+    const wf1 = ((p.word_f1 ?? 1) * 100).toFixed(1);
     el.innerHTML = `<strong>#${p.sample_index} ${p.doc_id}</strong><br>
-      <small style="color:var(--muted)">${p.config_name} | CER ${(p.cer*100).toFixed(2)}% | Del:${p.deletions} Sub:${p.substitutions} | ${p.latency_ms.toFixed(0)}ms</small>`;
+      <small style="color:var(--muted)">${p.config_name} | CER ${(p.cer*100).toFixed(2)}% | WordF1 ${wf1}% | TrueDel:${td} Reloc:${p.relocated_chars ?? 0} Sub:${p.substitutions}</small>`;
     el.onclick = () => loadPageDiff(p.doc_id, model);
     list.appendChild(el);
   }
+}
+
+function toggleOverlayImage(mode) {
+  const img = document.getElementById('docOverlayImg');
+  if (!img) return;
+  img.src = mode === 'source' ? img.dataset.source : img.dataset.annotated;
 }
 
 async function loadPageDiff(docId, model) {
@@ -500,24 +525,56 @@ async function loadPageDiff(docId, model) {
   const d = await fetchJson(`/api/pages/${encodeURIComponent(docId)}/diff` + q);
   const gtHtml = (d.spans || []).map(s => {
     if (s.op === 'equal') return `<span class="op-eq">${escapeHtml(s.gt)}</span>`;
-    if (s.op === 'delete') return `<span class="op-del" title="ตกหล่น">${escapeHtml(s.gt)}</span>`;
+    if (s.op === 'delete') return `<span class="op-del" title="ตกหล่นจริง">${escapeHtml(s.gt)}</span>`;
+    if (s.op === 'relocated_del') return `<span class="op-reloc" title="สลับตำแหน่งในตาราง">${escapeHtml(s.gt)}</span>`;
     if (s.op === 'replace') return `<span class="op-sub">${escapeHtml(s.gt)}</span>`;
     return '';
   }).join('');
   const predHtml = (d.spans || []).map(s => {
     if (s.op === 'equal') return `<span class="op-eq">${escapeHtml(s.pred)}</span>`;
-    if (s.op === 'delete') return `<span class="op-del-pill">[ตกหล่น: ${escapeHtml(s.gt)}]</span>`;
+    if (s.op === 'delete') return (s.gt || '').trim() ? `<span class="op-del-pill">[ตกหล่น: ${escapeHtml(s.gt)}]</span>` : '';
+    if (s.op === 'relocated_del') return `<span class="op-reloc-pill" title="อ่านได้ครบแต่อยู่คนละพิกัดตาราง">[สลับตำแหน่ง: ${escapeHtml(s.gt)}]</span>`;
+    if (s.op === 'relocated_ins') return `<span class="op-reloc" title="ข้อความถูกต้อง (สลับพิกัด)">${escapeHtml(s.pred)}</span>`;
     if (s.op === 'insert') return `<span class="op-ins">${escapeHtml(s.pred)}</span>`;
     return `<span class="op-sub">${escapeHtml(s.pred)}</span>`;
   }).join('');
+  const tokQ = getUiToken() ? '?token=' + encodeURIComponent(getUiToken()) : '';
+  const annUrl = d.annotated_image_url ? d.annotated_image_url + tokQ : '';
+  const srcUrl = d.source_image_url ? d.source_image_url + tokQ : '';
+  const m = d.metrics || {};
+  const td = m.true_deletions ?? m.deletions ?? 0;
+  const reloc = m.relocated_chars ?? 0;
+  const wf1 = ((m.word_f1 ?? 1) * 100).toFixed(1);
+  const tedsStr = m.teds != null ? `TEDS ${(m.teds * 100).toFixed(1)}%` : (m.pred_table_count ? `Table Valid: ${m.pred_table_valid ? 'PASS' : 'FAIL'}` : 'TEDS: N/A');
+
   document.getElementById('diffViewer').innerHTML = `
-    <h3>${d.model_name} — ${d.config_name} / ${d.doc_id}</h3>
-    <p style="color:var(--muted)">CER ${(d.metrics.cer*100).toFixed(2)}% | Char Acc ${d.metrics.char_accuracy_pct.toFixed(1)}% | Del:${d.metrics.deletions} Sub:${d.metrics.substitutions} Ins:${d.metrics.insertions} | Latency ${d.metrics.latency_ms.toFixed(1)} ms</p>
-    <h4>Ground Truth (human_verified) — แดง = ตกหล่น</h4>
-    <div class="diff-box">${gtHtml}</div>
-    <h4>ผล OCR (ไฮไลต์จุดผิดรายตัวอักษร)</h4>
-    <div class="diff-box">${predHtml}</div>
-    ${d.diff_image_url ? `<h4>รูปภาพสรุปผลจากโฟลเดอร์ diff_images</h4><img class="diff-png" src="${d.diff_image_url}${getUiToken() ? '?token=' + encodeURIComponent(getUiToken()) : ''}" alt="Diff PNG">` : ''}
+    <h3>${escapeHtml(d.model_name)} — ${escapeHtml(d.config_name)} / ${escapeHtml(d.doc_id)}</h3>
+    <p style="color:var(--muted)">CER ${(m.cer*100).toFixed(2)}% | Char Acc ${(m.char_accuracy_pct ?? 0).toFixed(1)}% | Word F1 ${wf1}% | TrueDel:${td} Reloc:${reloc} Sub:${m.substitutions ?? 0} Ins:${m.insertions ?? 0} | ${tedsStr} | Latency ${(m.latency_ms ?? 0).toFixed(1)} ms</p>
+    <div class="doc-overlay-grid">
+      <div>
+        ${(annUrl || srcUrl) ? `
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+            <strong style="font-size:0.9rem;">ภาพเอกสารจริง</strong>
+            ${annUrl ? `<button onclick="toggleOverlayImage('annotated')">แสดงกรอบสี (Annotated)</button>` : ''}
+            ${srcUrl ? `<button onclick="toggleOverlayImage('source')">ภาพต้นฉบับ (Original)</button>` : ''}
+          </div>
+          <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;">
+            <span style="color:#22c55e;">■ ถูกต้อง</span> &nbsp;
+            <span style="color:#f59e0b;">■ อ่านเพี้ยน</span> &nbsp;
+            <span style="color:#ef4444;">■ ตกหล่นจริง</span> &nbsp;
+            <span style="color:#3b82f6;">■ สลับตำแหน่งตาราง</span>
+          </div>
+          <img id="docOverlayImg" class="diff-png" src="${annUrl || srcUrl}" data-annotated="${annUrl}" data-source="${srcUrl}" alt="Document Overlay">
+        ` : '<p style="color:var(--muted)">ไม่มีภาพเอกสารต้นฉบับ</p>'}
+      </div>
+      <div>
+        <h4>Ground Truth (human_verified) — แดง = ตกหล่นจริง | ฟ้า = สลับพิกัด</h4>
+        <div class="diff-box">${gtHtml}</div>
+        <h4>ผล OCR (ไฮไลต์จุดผิดรายตัวอักษร)</h4>
+        <div class="diff-box">${predHtml}</div>
+      </div>
+    </div>
+    ${d.diff_image_url ? `<h4>รูปภาพการ์ดสรุปจาก diff_images/all_pages</h4><img class="diff-png" src="${d.diff_image_url}${tokQ}" alt="Diff PNG">` : ''}
   `;
 }
 
@@ -551,6 +608,17 @@ async function resumeRun() {
   });
   if (res.run_id) currentRunId = res.run_id;
   await refreshStatus();
+}
+
+async function reEvaluateRun() {
+  const res = await fetchJson('/api/control/re-evaluate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({run_id: currentRunId})
+  });
+  if (res.run_id) currentRunId = res.run_id;
+  await refreshStatus();
+  setTimeout(() => { loadLeaderboard(); loadPages(); }, 1200);
 }
 
 async function runPreflight() {

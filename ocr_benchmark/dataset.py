@@ -45,6 +45,7 @@ _VERIFIED_FIELDS = (
     "annotation_type",
 )
 _DOC_ID_FIELDS = ("doc_id", "id", "page_id", "filename", "file_name", "source_id")
+_GT_TABLE_FIELDS = ("ground_truth_table", "gt_table_html", "gt_html", "table_html", "html_table", "gt_latex")
 
 
 @dataclass
@@ -59,6 +60,7 @@ class OCRSample:
     ground_truth: str
     human_verified: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
+    ground_truth_table: str = ""
 
 
 def _safe_token(value: str) -> str:
@@ -114,6 +116,21 @@ def extract_ground_truth(row: dict[str, Any]) -> str:
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val
+    return ""
+
+
+def extract_ground_truth_table(row: dict[str, Any], gt_text: str = "") -> str:
+    """Extract structured table ground truth from dedicated columns or embedded markup."""
+    for key in _GT_TABLE_FIELDS:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    if gt_text:
+        from ocr_benchmark.table_parser import extract_tables_and_segments
+
+        _, tables = extract_tables_and_segments(gt_text)
+        if tables:
+            return gt_text
     return ""
 
 
@@ -364,6 +381,7 @@ def prepare_benchmark_dataset(
                     "_ds_ref": ds,
                     "_row_idx": idx,
                     "ground_truth": gt,
+                    "ground_truth_table": extract_ground_truth_table(row, gt),
                     "human_verified": is_row_human_verified(row, cfg_name, str(split_name)),
                 }
                 cfg_fallback.append(entry)
@@ -424,6 +442,7 @@ def prepare_benchmark_dataset(
                 image_path=str(img_path),
                 ground_truth=str(item["ground_truth"]),
                 human_verified=bool(item["human_verified"]),
+                ground_truth_table=str(item.get("ground_truth_table", "")),
             )
         )
 

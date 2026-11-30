@@ -1,4 +1,4 @@
-"""Visual diff renderer: mkdir diff_images/<model>/{all_pages,worst_10} + PNG & HTML diffs."""
+"""Visual diff renderer: diff_images/<model>/{all_pages,worst_10,annotated_pages} + PNG & HTML diffs."""
 
 from __future__ import annotations
 
@@ -8,8 +8,19 @@ from pathlib import Path
 from typing import Any
 
 from ocr_benchmark._png import encode_rgb_png
-from ocr_benchmark.metrics import Opcode, PageEvalMetrics, char_edit_distance_and_opcodes
+from ocr_benchmark.bbox_overlay import (
+    build_annotated_boxes,
+    render_annotated_document_pil,
+    save_annotated_document_png,
+)
+from ocr_benchmark.metrics import (
+    Opcode,
+    PageEvalMetrics,
+    char_edit_distance_and_opcodes,
+    classify_relocated_opcodes,
+)
 from ocr_benchmark.normalize import normalize_thai_ocr_text
+from ocr_benchmark.table_parser import flatten_document_for_eval
 
 _THAI_FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
@@ -29,19 +40,8 @@ def sanitize_slug(name: str) -> str:
 
 
 def build_diff_spans(gt_norm: str, pred_norm: str, opcodes: list[Opcode]) -> list[dict[str, str]]:
-    """Build structured diff spans for HTML rendering and Web UI Diff Inspector."""
-    spans: list[dict[str, str]] = []
-    for tag, i1, i2, j1, j2 in opcodes:
-        gt_slice = gt_norm[i1:i2]
-        pred_slice = pred_norm[j1:j2]
-        if tag == "equal":
-            spans.append({"op": "equal", "gt": gt_slice, "pred": pred_slice})
-        elif tag == "delete":
-            spans.append({"op": "delete", "gt": gt_slice, "pred": ""})
-        elif tag == "insert":
-            spans.append({"op": "insert", "gt": "", "pred": pred_slice})
-        else:
-            spans.append({"op": "replace", "gt": gt_slice, "pred": pred_slice})
+    """Build structured relocation-aware diff spans for PNG, HTML, and Web UI Diff Inspector."""
+    spans, _ = classify_relocated_opcodes(gt_norm, pred_norm, opcodes)
     return spans
 
 
@@ -73,7 +73,6 @@ def _render_fallback_png(
     col_sub = bytes((249, 115, 22))
     col_ins = bytes((234, 179, 8))
 
-    # Build character-position bar across x=32..608
     bar_w = width - 64
     total_units = max(1, sum(max(i2 - i1, j2 - j1) for _, i1, i2, j1, j2 in opcodes))
     bar_colors: list[bytes] = [col_eq] * bar_w
@@ -100,7 +99,6 @@ def _render_fallback_png(
             row.extend(bg * (width - 32 - bar_w))
             rows.append(bytes(row))
         elif 216 <= y <= 246:
-            # Color ratio summary bar: GT vs Pred length
             row = bytearray(bg * 32)
             gt_px = min(bar_w, max(8, int(bar_w * (gt_len / max(gt_len, pred_len, 1)))))
             row.extend(bytes((59, 130, 246)) * gt_px)
@@ -131,13 +129,13 @@ def _draw_highlighted_tokens(
         "delete": ((254, 202, 202), (153, 27, 27)),
         "replace": ((254, 215, 170), (154, 52, 18)),
         "insert": ((254, 240, 138), (133, 77, 14)),
+        "relocated": ((219, 234, 254), (30, 64, 175)),
     }
 
     for op, text in tokens:
         if not text:
             continue
         fill_bg, fill_fg = palette.get(op, (None, (15, 23, 42)))
-        # Split into small chunks for clean wrapping across Thai text
         chunks = [text[i : i + 12] for i in range(0, len(text), 12)]
         for chunk in chunks:
             bbox = draw.textbbox((0, 0), chunk, font=font)
@@ -146,7 +144,12 @@ def _draw_highlighted_tokens(
                 x = x_start
                 y += line_h
                 if y + line_h > max_y:
-                    draw.text((x_start, max_y - line_h), "... (truncated in PNG; see HTML diff for full page)", fill=(100, 116, 139), font=font)
+                    draw.text(
+                        (x_start, max_y - line_h),
+                        "... (truncated in PNG; see HTML diff for full page)",
+                        fill=(100, 116, 139),
+                        font=font,
+                    )
                     return max_y
             if fill_bg is not None:
                 draw.rectangle([x - 1, y + 1, x + w + 1, y + line_h - 3], fill=fill_bg)
@@ -160,9 +163,8 @@ def _render_pillow_png(
     source_image_path: Path,
     model_name: str,
     page_metrics: PageEvalMetrics,
-    gt_norm: str,
-    pred_norm: str,
-    opcodes: list[Opcode],
+    spans: list[dict[str, str]],
+    annotated_boxes: list[dict[str, Any]],
     model_p95_ms: float | None = None,
 ) -> None:
     from PIL import Image, ImageDraw  # type: ignore
@@ -175,62 +177,100 @@ def _render_pillow_png(
     font_sub = _find_thai_font(16)
     font_body = _find_thai_font(17)
 
-    # Top header bar
+    # Top header bar with Track 1 & Track 2 summary
     draw.rectangle([0, 0, canvas_w, 78], fill=(15, 23, 42))
-    p95_txt = f" | Model p95: {model_p95_ms:.1f} ms" if model_p95_ms is not None else ""
+    p95_txt = f" | p95: {model_p95_ms:.1f}ms" if model_p95_ms is not None else ""
+    teds_txt = (
+        f" | TEDS: {page_metrics.teds * 100:.1f}%"
+        if page_metrics.teds is not None
+        else (
+            f" | TblValid: {'OK' if page_metrics.pred_table_valid else 'ERR'}"
+            if page_metrics.pred_table_count > 0
+            else ""
+        )
+    )
     title = f"Model: {model_name}   |   {page_metrics.config_name} / {page_metrics.doc_id}"
     stats = (
-        f"CER: {page_metrics.cer * 100:.2f}%   |   Char Acc: {page_metrics.char_accuracy_pct:.1f}%   |   "
-        f"Thai WER: {page_metrics.thai_wer * 100:.2f}%   |   "
-        f"Missing(Del): {page_metrics.deletions}  Sub: {page_metrics.substitutions}  Ins: {page_metrics.insertions}   |   "
-        f"Page: {page_metrics.latency_ms:.1f} ms{p95_txt}"
+        f"CER: {page_metrics.cer * 100:.2f}%  |  Word F1: {page_metrics.word_f1 * 100:.1f}%  |  "
+        f"WER: {page_metrics.thai_wer * 100:.1f}%  |  "
+        f"TrueDel: {page_metrics.true_deletions}  Reloc: {page_metrics.relocated_chars}  "
+        f"Sub: {page_metrics.substitutions}  Ins: {page_metrics.insertions}{teds_txt}  |  "
+        f"Page: {page_metrics.latency_ms:.1f}ms{p95_txt}"
     )
     draw.text((24, 12), title, fill=(248, 250, 252), font=font_title)
     draw.text((24, 44), stats, fill=(148, 163, 184), font=font_sub)
 
-    # Left panel: source image
+    # Left panel: source image with colored bounding-box & polygon overlays
     draw.rectangle([20, 96, 864, 1140], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-    draw.text((34, 104), "Original Document Page", fill=(51, 65, 85), font=font_sub)
+    draw.text(
+        (34, 104),
+        "Document Overlay — Green=OK | Orange=Misread | Red=Missed | Blue=Relocated",
+        fill=(51, 65, 85),
+        font=font_sub,
+    )
     if source_image_path.exists():
         try:
-            with Image.open(source_image_path) as src_im:
-                src_rgb = src_im.convert("RGB")
-                src_rgb.thumbnail((820, 995))
-                img.paste(src_rgb, (32, 134))
+            annotated_thumb = render_annotated_document_pil(
+                source_image_path,
+                annotated_boxes,
+                target_size=(820, 995),
+            )
+            img.paste(annotated_thumb, (32, 134))
         except Exception:
             draw.text((34, 150), "[Unable to decode source image]", fill=(185, 28, 28), font=font_body)
 
-    # Right top panel: Ground Truth with missed chars highlighted red
+    # Right top panel: Ground Truth with missed / relocated / misread highlights
     draw.rectangle([884, 96, 1780, 604], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-    draw.text((898, 104), "Ground Truth (human_verified) — Red = missed by OCR, Orange = misread", fill=(30, 41, 59), font=font_sub)
+    draw.text(
+        (898, 104),
+        "Ground Truth — Red=Missed | Orange=Misread | Blue=Relocated in Table",
+        fill=(30, 41, 59),
+        font=font_sub,
+    )
     gt_tokens: list[tuple[str, str]] = []
-    for tag, i1, i2, _, _ in opcodes:
-        gt_slice = gt_norm[i1:i2]
-        if not gt_slice:
+    for sp in spans:
+        op = sp["op"]
+        g_txt = sp.get("gt", "")
+        if not g_txt:
             continue
-        if tag == "delete":
-            gt_tokens.append(("delete", gt_slice))
-        elif tag == "replace":
-            gt_tokens.append(("replace", gt_slice))
-        else:
-            gt_tokens.append(("equal", gt_slice))
+        if op == "delete":
+            gt_tokens.append(("delete", g_txt))
+        elif op == "relocated_del":
+            gt_tokens.append(("relocated", g_txt))
+        elif op == "replace":
+            gt_tokens.append(("replace", g_txt))
+        elif op == "equal":
+            gt_tokens.append(("equal", g_txt))
     _draw_highlighted_tokens(draw, gt_tokens, font_body, 900, 136, 864, 594)
 
-    # Right bottom panel: OCR output with inline highlights + missing markers
+    # Right bottom panel: OCR output with inline highlights + true missing / relocated badges
     draw.rectangle([884, 620, 1780, 1140], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-    draw.text((898, 628), "OCR Prediction — Green=OK | Orange=Wrong | Yellow=Extra | [Missing]=Omitted", fill=(30, 41, 59), font=font_sub)
+    draw.text(
+        (898, 628),
+        "OCR Output — Green=OK | Orange=Wrong | Yellow=Extra | Blue=Relocated | Red=[Missing]",
+        fill=(30, 41, 59),
+        font=font_sub,
+    )
     pred_tokens: list[tuple[str, str]] = []
-    for tag, i1, i2, j1, j2 in opcodes:
-        gt_slice = gt_norm[i1:i2]
-        pred_slice = pred_norm[j1:j2]
-        if tag == "equal":
-            pred_tokens.append(("equal", pred_slice))
-        elif tag == "replace":
-            pred_tokens.append(("replace", pred_slice))
-        elif tag == "insert":
-            pred_tokens.append(("insert", pred_slice))
-        elif tag == "delete":
-            snippet = gt_slice if len(gt_slice) <= 18 else gt_slice[:15] + "..."
+    for sp in spans:
+        op = sp["op"]
+        g_txt = sp.get("gt", "")
+        p_txt = sp.get("pred", "")
+        if op == "equal":
+            pred_tokens.append(("equal", p_txt))
+        elif op == "replace":
+            pred_tokens.append(("replace", p_txt))
+        elif op == "insert":
+            pred_tokens.append(("insert", p_txt))
+        elif op == "relocated_ins":
+            pred_tokens.append(("relocated", p_txt))
+        elif op == "relocated_del":
+            snippet = g_txt if len(g_txt) <= 18 else g_txt[:15] + "..."
+            pred_tokens.append(("relocated", f"[สลับ:{snippet}]"))
+        elif op == "delete":
+            if not g_txt.strip():
+                continue
+            snippet = g_txt if len(g_txt) <= 18 else g_txt[:15] + "..."
             pred_tokens.append(("delete", f"[ตก:{snippet}]"))
     _draw_highlighted_tokens(draw, pred_tokens, font_body, 900, 660, 864, 1128)
 
@@ -240,6 +280,7 @@ def _render_pillow_png(
 def _render_html_diff(
     out_path: Path,
     source_image_path: Path,
+    annotated_path: Path,
     model_name: str,
     page_metrics: PageEvalMetrics,
     spans: list[dict[str, str]],
@@ -248,19 +289,37 @@ def _render_html_diff(
     gt_parts: list[str] = []
     for sp in spans:
         op = sp["op"]
-        g = html.escape(sp["gt"])
-        p = html.escape(sp["pred"])
+        g = html.escape(sp.get("gt", ""))
+        p = html.escape(sp.get("pred", ""))
         if op == "equal":
             gt_parts.append(f'<span class="eq">{g}</span>')
             pred_parts.append(f'<span class="eq">{p}</span>')
         elif op == "delete":
-            gt_parts.append(f'<span class="del" title="ตกหล่น">{g}</span>')
-            pred_parts.append(f'<span class="del-badge" title="ตกหล่น">[ตกหล่น: {g}]</span>')
+            gt_parts.append(f'<span class="del" title="ตกหล่นจริง">{g}</span>')
+            if sp.get("gt", "").strip():
+                pred_parts.append(f'<span class="del-badge" title="ตกหล่นจริง">[ตกหล่น: {g}]</span>')
+        elif op == "relocated_del":
+            gt_parts.append(f'<span class="reloc" title="อ่านได้ครบแต่อยู่คนละพิกัดตาราง">{g}</span>')
+            pred_parts.append(f'<span class="reloc-badge" title="อ่านได้ครบแต่อยู่คนละพิกัดตาราง">[สลับตำแหน่ง: {g}]</span>')
+        elif op == "relocated_ins":
+            pred_parts.append(f'<span class="reloc" title="ข้อความถูกต้อง (สลับพิกัดตาราง)">{p}</span>')
         elif op == "insert":
             pred_parts.append(f'<span class="ins" title="อ่านเกิน">{p}</span>')
         else:
             gt_parts.append(f'<span class="sub" title="อ่านเพี้ยน">{g}</span>')
             pred_parts.append(f'<span class="sub" title="เดิม: {g}">{p}</span>')
+
+    safe_model = sanitize_slug(model_name)
+    rel_annotated = f"../../diff_images/{safe_model}/annotated_pages/{annotated_path.name}"
+    teds_html = (
+        f" | TEDS: {page_metrics.teds * 100:.1f}%"
+        if page_metrics.teds is not None
+        else (
+            f" | Table Valid: {'PASS' if page_metrics.pred_table_valid else 'FAIL'}"
+            if page_metrics.pred_table_count > 0
+            else " | TEDS: N/A (Flat GT)"
+        )
+    )
 
     doc = f"""<!doctype html>
 <html lang="th">
@@ -275,6 +334,8 @@ def _render_html_diff(
   .eq {{ color: #14532d; }}
   .del {{ background: #fecaca; color: #991b1b; padding: 1px 2px; border-radius: 3px; }}
   .del-badge {{ background: #fee2e2; color: #b91c1c; border: 1px dashed #ef4444; padding: 0 4px; border-radius: 4px; font-size: 0.9em; }}
+  .reloc {{ background: #dbeafe; color: #1e40af; padding: 1px 2px; border-radius: 3px; }}
+  .reloc-badge {{ background: #eff6ff; color: #1d4ed8; border: 1px dashed #3b82f6; padding: 0 4px; border-radius: 4px; font-size: 0.9em; }}
   .sub {{ background: #fed7aa; color: #9a3412; padding: 1px 2px; border-radius: 3px; }}
   .ins {{ background: #fef08a; color: #854d0e; padding: 1px 2px; border-radius: 3px; }}
   img {{ max-width: 100%; border: 1px solid #e2e8f0; border-radius: 6px; }}
@@ -283,12 +344,16 @@ def _render_html_diff(
 <body>
   <div class="bar">
     <strong>{html.escape(model_name)}</strong> | {html.escape(page_metrics.config_name)} / {html.escape(page_metrics.doc_id)}
-    | CER: {page_metrics.cer * 100:.2f}% | Char Acc: {page_metrics.char_accuracy_pct:.1f}%
-    | Del: {page_metrics.deletions} Sub: {page_metrics.substitutions} Ins: {page_metrics.insertions}
-    | Latency: {page_metrics.latency_ms:.1f} ms
+    | CER: {page_metrics.cer * 100:.2f}% | Word F1: {page_metrics.word_f1 * 100:.1f}%
+    | TrueDel: {page_metrics.true_deletions} Reloc: {page_metrics.relocated_chars} Sub: {page_metrics.substitutions} Ins: {page_metrics.insertions}
+    {html.escape(teds_html)} | Latency: {page_metrics.latency_ms:.1f} ms
   </div>
   <div class="grid">
-    <div class="card"><h3>ภาพเอกสารต้นฉบับ</h3><p>{html.escape(str(source_image_path))}</p></div>
+    <div class="card">
+      <h3>ภาพเอกสารจริงพร้อมกรอบสี (เขียว=ถูก | ส้ม=เพี้ยน | แดง=ตกหล่น | ฟ้า=สลับตำแหน่ง)</h3>
+      <img src="{html.escape(rel_annotated)}" alt="Annotated document overlay">
+      <p style="font-size:0.82em;color:#64748b;">Source: {html.escape(str(source_image_path))}</p>
+    </div>
     <div>
       <div class="card" style="margin-bottom:12px;"><h3>Ground Truth (human_verified)</h3><div>{''.join(gt_parts)}</div></div>
       <div class="card"><h3>ผล OCR (ไฮไลต์รายตัวอักษร)</h3><div>{''.join(pred_parts)}</div></div>
@@ -311,26 +376,42 @@ def render_page_diff_artifacts(
     pred_norm: str | None = None,
     opcodes: list[Opcode] | None = None,
     model_p95_ms: float | None = None,
+    pred_boxes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Ensure diff directories exist (`mkdir`) and render side-by-side PNG & HTML diffs."""
+    """Render side-by-side PNG, full-res annotated document overlay PNG, and HTML diff."""
     safe_model = sanitize_slug(model_name)
     all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
     worst_dir = run_dir / "diff_images" / safe_model / "worst_10"
+    annotated_dir = run_dir / "diff_images" / safe_model / "annotated_pages"
     html_dir = run_dir / "diff_html" / safe_model
     all_pages_dir.mkdir(parents=True, exist_ok=True)
     worst_dir.mkdir(parents=True, exist_ok=True)
+    annotated_dir.mkdir(parents=True, exist_ok=True)
     html_dir.mkdir(parents=True, exist_ok=True)
 
     if gt_norm is None:
         gt_norm = normalize_thai_ocr_text(gt_raw, strip_markup=True)
     if pred_norm is None:
-        pred_norm = normalize_thai_ocr_text(pred_raw, strip_markup=True)
+        pred_norm, _ = flatten_document_for_eval(pred_raw, gt_norm=gt_norm)
     if opcodes is None:
         _, _, _, _, opcodes = char_edit_distance_and_opcodes(gt_norm, pred_norm)
 
+    spans = build_diff_spans(gt_norm, pred_norm, opcodes)
+    annotated_boxes = build_annotated_boxes(
+        source_image_path=source_image_path,
+        gt_norm=gt_norm,
+        pred_norm=pred_norm,
+        spans=spans,
+        pred_boxes=pred_boxes,
+        true_deletions=page_metrics.true_deletions,
+    )
+
     stem = f"{sample_index:03d}__{sanitize_slug(page_metrics.config_name)}__{sanitize_slug(page_metrics.doc_id)}"
     png_path = all_pages_dir / f"{stem}.png"
+    annotated_path = annotated_dir / f"{stem}.png"
     html_path = html_dir / f"{stem}.html"
+
+    save_annotated_document_png(annotated_path, source_image_path, annotated_boxes)
 
     try:
         from PIL import Image  # type: ignore  # noqa: F401
@@ -340,23 +421,23 @@ def render_page_diff_artifacts(
             source_image_path,
             model_name,
             page_metrics,
-            gt_norm,
-            pred_norm,
-            opcodes,
+            spans,
+            annotated_boxes,
             model_p95_ms=model_p95_ms,
         )
     except ImportError:
         _render_fallback_png(png_path, opcodes, len(gt_norm), len(pred_norm))
 
-    spans = build_diff_spans(gt_norm, pred_norm, opcodes)
-    _render_html_diff(html_path, source_image_path, model_name, page_metrics, spans)
+    _render_html_diff(html_path, source_image_path, annotated_path, model_name, page_metrics, spans)
 
     return {
         "png_path": png_path,
+        "annotated_path": annotated_path,
         "html_path": html_path,
         "all_pages_dir": all_pages_dir,
         "worst_dir": worst_dir,
         "spans": spans,
+        "annotated_boxes": annotated_boxes,
     }
 
 

@@ -16,12 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from llm_benchmark.monitor import SystemMonitor
+from ocr_benchmark.bbox_overlay import build_annotated_boxes, save_annotated_document_png
 from ocr_benchmark.checkpoint import load_commits_index
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import char_edit_distance_and_opcodes
 from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.preflight import run_preflight_checks
-from ocr_benchmark.runner import generate_run_id, run_ocr_suite
+from ocr_benchmark.runner import generate_run_id, re_evaluate_run, run_ocr_suite
+from ocr_benchmark.table_parser import flatten_document_for_eval
 from ocr_benchmark.visualizer import build_diff_spans, sanitize_slug
 
 try:
@@ -265,18 +267,23 @@ class BenchmarkUIController:
                     "config_name": rec.get("config_name", ""),
                     "cer": m.get("cer", 0.0),
                     "char_accuracy_pct": m.get("char_accuracy_pct", 0.0),
+                    "word_f1": m.get("word_f1", 1.0),
                     "thai_wer": m.get("thai_wer", 0.0),
                     "deletions": m.get("deletions", 0),
+                    "true_deletions": m.get("true_deletions", m.get("deletions", 0)),
+                    "relocated_chars": m.get("relocated_chars", 0),
                     "substitutions": m.get("substitutions", 0),
                     "insertions": m.get("insertions", 0),
+                    "teds": m.get("teds"),
                     "latency_ms": m.get("latency_ms", 0.0),
                     "diff_image_url": self._to_media_url(rec.get("diff_image_path", "")) if rec.get("diff_image_path") else "",
+                    "annotated_image_url": self._to_media_url(rec.get("annotated_image_path", "")) if rec.get("annotated_image_path") else "",
                     "source_image_url": self._to_media_url(rec.get("image_path", "")) if rec.get("image_path") else "",
                 }
             )
 
         if page_filter == "worst_10":
-            pages = sorted(pages, key=lambda p: (p["cer"], p["deletions"] + p["substitutions"]), reverse=True)[:10]
+            pages = sorted(pages, key=lambda p: (p["cer"], p["true_deletions"] + p["substitutions"]), reverse=True)[:10]
         else:
             pages.sort(key=lambda p: p["sample_index"])
 
@@ -287,7 +294,8 @@ class BenchmarkUIController:
         if not run_dir:
             return None
         target_model = model_name or next(iter(self.models.keys()), "")
-        pred_file = run_dir / "models" / sanitize_slug(target_model) / "predictions.jsonl"
+        safe_model = sanitize_slug(target_model)
+        pred_file = run_dir / "models" / safe_model / "predictions.jsonl"
         if not pred_file.exists():
             return None
         for line in pred_file.read_text(encoding="utf-8").splitlines():
@@ -295,9 +303,31 @@ class BenchmarkUIController:
                 continue
             rec = json.loads(line)
             if rec.get("doc_id") == doc_id:
-                gt_norm = rec.get("gt_norm") or normalize_thai_ocr_text(rec.get("ground_truth", ""), strip_markup=True)
-                pred_norm = rec.get("pred_norm") or normalize_thai_ocr_text(rec.get("prediction", ""), strip_markup=True)
+                gt_norm = normalize_thai_ocr_text(rec.get("ground_truth", ""), strip_markup=True)
+                if rec.get("table_order_mode"):
+                    pred_norm = rec.get("pred_norm") or flatten_document_for_eval(rec.get("prediction", ""), gt_norm=gt_norm)[0]
+                else:
+                    pred_norm, _ = flatten_document_for_eval(rec.get("prediction", ""), gt_norm=gt_norm)
                 _, _, _, _, opcodes = char_edit_distance_and_opcodes(gt_norm, pred_norm)
+                spans = build_diff_spans(gt_norm, pred_norm, opcodes)
+
+                annotated_path_str = rec.get("annotated_image_path", "")
+                if (not annotated_path_str or not Path(annotated_path_str).exists()) and rec.get("image_path"):
+                    src_img = Path(rec["image_path"])
+                    if src_img.exists():
+                        stem = f"{int(rec.get('sample_index', 0)):03d}__{sanitize_slug(rec.get('config_name', ''))}__{sanitize_slug(doc_id)}"
+                        gen_path = run_dir / "diff_images" / safe_model / "annotated_pages" / f"{stem}.png"
+                        ann_boxes = build_annotated_boxes(
+                            source_image_path=src_img,
+                            gt_norm=gt_norm,
+                            pred_norm=pred_norm,
+                            spans=spans,
+                            pred_boxes=rec.get("pred_boxes"),
+                            true_deletions=int(rec.get("metrics", {}).get("true_deletions", rec.get("metrics", {}).get("deletions", 0))),
+                        )
+                        save_annotated_document_png(gen_path, src_img, ann_boxes)
+                        annotated_path_str = str(gen_path)
+
                 return {
                     "run_id": run_dir.name,
                     "model_name": target_model,
@@ -308,8 +338,9 @@ class BenchmarkUIController:
                     "prediction": rec.get("prediction", ""),
                     "gt_norm": gt_norm,
                     "pred_norm": pred_norm,
-                    "spans": build_diff_spans(gt_norm, pred_norm, opcodes),
+                    "spans": spans,
                     "diff_image_url": self._to_media_url(rec.get("diff_image_path", "")) if rec.get("diff_image_path") else "",
+                    "annotated_image_url": self._to_media_url(annotated_path_str) if annotated_path_str else "",
                     "source_image_url": self._to_media_url(rec.get("image_path", "")) if rec.get("image_path") else "",
                 }
         return None
@@ -384,6 +415,43 @@ class BenchmarkUIController:
         req = dict(body or {})
         req.setdefault("resume_run_id", self._active_run_id or self._latest_run_id())
         return self.start_run(req)
+
+    def re_evaluate(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        req = body or {}
+        target_run_id = req.get("run_id") or self._active_run_id or self._latest_run_id()
+        with self._lock:
+            if self._is_running:
+                return {"started": False, "reason": "Benchmark or re-evaluation is already running", "run_id": self._active_run_id}
+            if not target_run_id:
+                return {"started": False, "reason": "No run_id available to re-evaluate"}
+            self._is_running = True
+            self._last_error = None
+            self._active_run_id = str(target_run_id)
+            model_names = req.get("models")
+
+        def _bg_reeval() -> None:
+            try:
+                re_evaluate_run(
+                    bench_config=self.bench_config,
+                    run_id=str(target_run_id),
+                    model_names=model_names,
+                    configured_models=self.models,
+                    save_diffs=self.bench_config.save_diff_images,
+                    on_progress=self._on_progress,
+                )
+            except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
+                with self._lock:
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                with self._lock:
+                    self._is_running = False
+
+        self._worker_thread = threading.Thread(target=_bg_reeval, name="ocr-bench-reeval", daemon=True)
+        self._worker_thread.start()
+        return {"started": True, "run_id": str(target_run_id)}
 
     def get_preflight(self) -> dict[str, Any]:
         return run_preflight_checks(
@@ -492,6 +560,11 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
     def control_resume(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         _require_auth(request)
         return controller.resume_run(payload)
+
+    @app.post("/api/control/re-evaluate")
+    def control_re_evaluate(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        _require_auth(request)
+        return controller.re_evaluate(payload)
 
     return app
 
@@ -610,6 +683,9 @@ def create_stdlib_http_server(
                 return
             if parsed.path == "/api/control/resume":
                 self._send_json(controller.resume_run(body))
+                return
+            if parsed.path == "/api/control/re-evaluate":
+                self._send_json(controller.re_evaluate(body))
                 return
             self._send_json({"detail": "Not found"}, HTTPStatus.NOT_FOUND)
 
