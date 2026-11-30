@@ -12,9 +12,11 @@ HOST_ARCH="$(uname -m)"
 uname -a
 if [[ "${HOST_ARCH}" == "aarch64" || "${HOST_ARCH}" == "arm64" ]]; then
   DOCKER_PLATFORM="linux/arm64"
+  WANT_ARCH="arm64"
 else
   echo "WARNING: Host arch is '${HOST_ARCH}', expected 'aarch64' for NVIDIA DGX Spark."
   DOCKER_PLATFORM="linux/amd64"
+  WANT_ARCH="amd64"
 fi
 
 if command -v nvidia-smi >/dev/null 2>&1; then
@@ -46,6 +48,23 @@ generate_secret() {
   fi
 }
 
+set_env_var() {
+  local key="$1"
+  local val="$2"
+  if grep -qE "^${key}=" "${ENV_FILE}"; then
+    sed -i.bak "s|^${key}=.*|${key}=${val}|" "${ENV_FILE}" && rm -f "${ENV_FILE}.bak"
+  else
+    printf '%s=%s\n' "${key}" "${val}" >> "${ENV_FILE}"
+  fi
+}
+
+get_env_var() {
+  local key="$1"
+  if grep -qE "^${key}=" "${ENV_FILE}"; then
+    grep -E "^${key}=" "${ENV_FILE}" | tail -n1 | cut -d= -f2-
+  fi
+}
+
 ensure_env_var() {
   local key="$1"
   local default_val="$2"
@@ -57,17 +76,11 @@ ensure_env_var() {
 ensure_strong_secret() {
   local key="$1"
   local current=""
-  if grep -qE "^${key}=" "${ENV_FILE}"; then
-    current="$(grep -E "^${key}=" "${ENV_FILE}" | tail -n1 | cut -d= -f2-)"
-  fi
+  current="$(get_env_var "${key}" || true)"
   if [[ -z "${current}" || "${current}" == "EMPTY" ]]; then
     local fresh
     fresh="$(generate_secret)"
-    if grep -qE "^${key}=" "${ENV_FILE}"; then
-      sed -i.bak "s|^${key}=.*|${key}=${fresh}|" "${ENV_FILE}" && rm -f "${ENV_FILE}.bak"
-    else
-      printf '%s=%s\n' "${key}" "${fresh}" >> "${ENV_FILE}"
-    fi
+    set_env_var "${key}" "${fresh}"
     echo "Generated strong random secret for ${key} in .env"
   fi
 }
@@ -78,13 +91,26 @@ DOCKER_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || id -g)"
 
 ensure_env_var "HF_TOKEN" ""
 ensure_env_var "VLLM_PORT" "8000"
-ensure_env_var "OCR_UI_PORT" "8080"
-ensure_env_var "VLLM_DOCKER_IMAGE" "nvcr.io/nvidia/vllm:latest"
+ensure_env_var "OCR_UI_PORT" "8082"
 ensure_env_var "HOST_UID" "${HOST_UID}"
 ensure_env_var "HOST_GID" "${HOST_GID}"
 ensure_env_var "DOCKER_GID" "${DOCKER_GID}"
 ensure_strong_secret "VLLM_API_KEY"
 ensure_strong_secret "OCR_UI_TOKEN"
+
+# Auto-migrate stale .env values where VLLM_DOCKER_IMAGE was set to upstream nvcr.io/:latest
+CURRENT_VLLM_RUNTIME="$(get_env_var "VLLM_DOCKER_IMAGE" || true)"
+if [[ -z "${CURRENT_VLLM_RUNTIME}" || "${CURRENT_VLLM_RUNTIME}" == nvcr.io/* ]]; then
+  set_env_var "VLLM_DOCKER_IMAGE" "ocr-vllm-spark:latest"
+  if [[ -n "${CURRENT_VLLM_RUNTIME}" && "${CURRENT_VLLM_RUNTIME}" != "ocr-vllm-spark:latest" ]]; then
+    echo "Migrated VLLM_DOCKER_IMAGE from '${CURRENT_VLLM_RUNTIME}' -> 'ocr-vllm-spark:latest' in .env"
+  fi
+fi
+
+CURRENT_BASE_VLLM="$(get_env_var "BASE_VLLM_IMAGE" || true)"
+if [[ "${CURRENT_BASE_VLLM}" == "nvcr.io/nvidia/vllm:latest" ]]; then
+  set_env_var "BASE_VLLM_IMAGE" ""
+fi
 
 chmod 600 "${ENV_FILE}"
 
@@ -93,6 +119,113 @@ set -a
 source "${ENV_FILE}"
 set +a
 
+image_supports_arch() {
+  local img="$1"
+  local want_arch="$2"
+  local local_arch=""
+  local_arch="$(docker image inspect --format '{{.Architecture}}' "${img}" 2>/dev/null || true)"
+  if [[ -n "${local_arch}" ]]; then
+    [[ "${local_arch}" == "${want_arch}" ]]
+    return $?
+  fi
+  local manifest=""
+  manifest="$(docker manifest inspect "${img}" 2>/dev/null || true)"
+  if [[ -z "${manifest}" ]]; then
+    return 1
+  fi
+  if echo "${manifest}" | grep -qE "\"architecture\"[[:space:]]*:[[:space:]]*\"${want_arch}\""; then
+    return 0
+  fi
+  if ! echo "${manifest}" | grep -q '"manifests"'; then
+    return 0
+  fi
+  return 1
+}
+
+resolve_arm64_image() {
+  local label="$1"
+  local configured="$2"
+  local local_regex="$3"
+  shift 3
+  local candidates=("$@")
+
+  if [[ -n "${configured}" && "${configured}" != "nvcr.io/nvidia/vllm:latest" ]]; then
+    if image_supports_arch "${configured}" "${WANT_ARCH}"; then
+      echo "${configured}"
+      return 0
+    fi
+    echo "WARNING: Configured ${label}='${configured}' was not found for ${WANT_ARCH}; auto-probing alternatives..." >&2
+  fi
+
+  local local_img=""
+  while IFS= read -r local_img; do
+    [[ -z "${local_img}" ]] && continue
+    if [[ "${local_img}" == *":<none>" ]]; then
+      continue
+    fi
+    if image_supports_arch "${local_img}" "${WANT_ARCH}"; then
+      echo "${local_img}"
+      return 0
+    fi
+  done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "${local_regex}" || true)
+
+  local cand=""
+  for cand in "${candidates[@]}"; do
+    if image_supports_arch "${cand}" "${WANT_ARCH}"; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+echo "Resolving compatible ${DOCKER_PLATFORM} base images..."
+if ! RESOLVED_VLLM_BASE="$(resolve_arm64_image \
+  "BASE_VLLM_IMAGE" \
+  "${BASE_VLLM_IMAGE:-}" \
+  '^(nvcr\.io/nvidia/vllm|vllm/vllm-openai):' \
+  "nvcr.io/nvidia/vllm:26.03-py3" \
+  "nvcr.io/nvidia/vllm:26.02-py3" \
+  "nvcr.io/nvidia/vllm:26.01-py3" \
+  "nvcr.io/nvidia/vllm:25.12.post1-py3" \
+  "nvcr.io/nvidia/vllm:25.12-py3" \
+  "nvcr.io/nvidia/vllm:25.11-py3" \
+  "nvcr.io/nvidia/vllm:25.10-py3" \
+  "nvcr.io/nvidia/vllm:25.09-py3" \
+  "vllm/vllm-openai:latest" \
+  "vllm/vllm-openai:nightly")"; then
+  echo "ERROR: Could not find a ${DOCKER_PLATFORM} vLLM base image." >&2
+  echo "Hint: If using NVIDIA NGC, verify network/login ('docker login nvcr.io') or set BASE_VLLM_IMAGE=<valid_tag> in ${ENV_FILE}." >&2
+  exit 1
+fi
+
+if ! RESOLVED_PYTORCH_BASE="$(resolve_arm64_image \
+  "BASE_PYTORCH_IMAGE" \
+  "${BASE_PYTORCH_IMAGE:-}" \
+  '^nvcr\.io/nvidia/pytorch:' \
+  "nvcr.io/nvidia/pytorch:26.03-py3" \
+  "nvcr.io/nvidia/pytorch:26.02-py3" \
+  "nvcr.io/nvidia/pytorch:26.01-py3" \
+  "nvcr.io/nvidia/pytorch:25.12-py3" \
+  "nvcr.io/nvidia/pytorch:25.11-py3" \
+  "nvcr.io/nvidia/pytorch:25.10-py3" \
+  "nvcr.io/nvidia/pytorch:25.09-py3" \
+  "python:3.12-bookworm")"; then
+  echo "ERROR: Could not find a ${DOCKER_PLATFORM} PyTorch/Python base image." >&2
+  echo "Hint: Set BASE_PYTORCH_IMAGE=<valid_tag> in ${ENV_FILE}." >&2
+  exit 1
+fi
+
+set_env_var "BASE_VLLM_IMAGE" "${RESOLVED_VLLM_BASE}"
+set_env_var "BASE_PYTORCH_IMAGE" "${RESOLVED_PYTORCH_BASE}"
+set_env_var "VLLM_DOCKER_IMAGE" "ocr-vllm-spark:latest"
+chmod 600 "${ENV_FILE}"
+
+echo "  BASE_VLLM_IMAGE    = ${RESOLVED_VLLM_BASE}"
+echo "  BASE_PYTORCH_IMAGE = ${RESOLVED_PYTORCH_BASE}"
+echo "  VLLM_DOCKER_IMAGE  = ocr-vllm-spark:latest"
+
 mkdir -p ocr_benchmark_data ocr_benchmark_outputs
 
 echo ""
@@ -100,12 +233,13 @@ echo "=== [3/5] Building DGX Spark (${DOCKER_PLATFORM}) Docker Images ==="
 DOCKER_BUILDKIT=1 docker build \
   --platform "${DOCKER_PLATFORM}" \
   -f docker/ocr/Dockerfile.vllm.spark \
-  --build-arg "BASE_VLLM_IMAGE=${VLLM_DOCKER_IMAGE:-nvcr.io/nvidia/vllm:latest}" \
+  --build-arg "BASE_VLLM_IMAGE=${RESOLVED_VLLM_BASE}" \
   -t ocr-vllm-spark:latest .
 
 DOCKER_BUILDKIT=1 docker build \
   --platform "${DOCKER_PLATFORM}" \
   -f docker/ocr/Dockerfile.pipelines.spark \
+  --build-arg "BASE_PYTORCH_IMAGE=${RESOLVED_PYTORCH_BASE}" \
   -t ocr-pipelines-spark:latest .
 
 echo "Built image architectures:"

@@ -349,10 +349,26 @@ class TestSecurityHardening(unittest.TestCase):
                 orch.start_vllm_for_model(spec, cache_dir, ready_timeout_s=5.0)
 
             docker_run_cmd = [c for c in recorded_cmds if len(c) > 2 and c[0] == "docker" and c[1] == "run"][0]
+            self.assertEqual(orch.vllm_image, "ocr-vllm-spark:latest")
             self.assertIn("127.0.0.1:8000:8000", docker_run_cmd)
+            self.assertIn("TRITON_CACHE_DIR=/tmp/triton", docker_run_cmd)
+            self.assertIn("USER=ocr", docker_run_cmd)
             self.assertNotEqual(spec.api_key, "EMPTY")
             self.assertGreaterEqual(len(spec.api_key), 32)
             self.assertIn(f"VLLM_API_KEY={spec.api_key}", docker_run_cmd)
+
+    def test_no_nonexistent_ngc_latest_tag_defaults(self) -> None:
+        for rel_path in (
+            "docker/ocr/Dockerfile.vllm.spark",
+            "docker/ocr/Dockerfile.pipelines.spark",
+            "ocr_benchmark/lifecycle.py",
+        ):
+            content = Path(rel_path).read_text(encoding="utf-8")
+            self.assertNotIn("nvcr.io/nvidia/vllm:latest", content, f"Stale :latest NGC tag in {rel_path}")
+
+        setup_text = Path("scripts/ocr/setup_dgx_spark.sh").read_text(encoding="utf-8")
+        self.assertIn("resolve_arm64_image", setup_text)
+        self.assertIn("nvcr.io/nvidia/vllm:26.01-py3", setup_text)
 
     def test_ui_token_auth_enforced_when_configured(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

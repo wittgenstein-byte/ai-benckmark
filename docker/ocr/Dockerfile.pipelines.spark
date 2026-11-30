@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG BASE_PYTORCH_IMAGE=nvcr.io/nvidia/pytorch:25.02-py3
+ARG BASE_PYTORCH_IMAGE=nvcr.io/nvidia/pytorch:26.01-py3
 FROM ${BASE_PYTORCH_IMAGE}
 
 ARG TARGETARCH
@@ -25,7 +25,9 @@ RUN echo "Building ocr-pipelines-spark for TARGETARCH=${TARGETARCH:-arm64}" \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --upgrade pip && pip install \
+RUN pip install --upgrade pip \
+    && python3 -c "import importlib.metadata as m; pkgs=['torch','torchvision','torchaudio']; lines=[f'{p}=={m.version(p)}' for p in pkgs if p in {d.metadata['Name'].lower() for d in m.distributions()}]; open('/tmp/ngc-constraints.txt','w').write('\n'.join(lines))" \
+    && (pip install -c /tmp/ngc-constraints.txt \
     pytesseract \
     "git+https://github.com/Remtir/AksonOCR-Lite" \
     docling \
@@ -41,7 +43,24 @@ RUN pip install --upgrade pip && pip install \
     uvicorn \
     httpx \
     psutil \
-    pyyaml
+    pyyaml || pip install \
+    pytesseract \
+    "git+https://github.com/Remtir/AksonOCR-Lite" \
+    docling \
+    easyocr \
+    "paddleocr>=3.0.0" \
+    onnxruntime \
+    rapidfuzz \
+    pythainlp \
+    datasets \
+    "huggingface_hub[cli]>=0.23.0" \
+    Pillow \
+    fastapi \
+    uvicorn \
+    httpx \
+    psutil \
+    pyyaml) \
+    && rm -f /tmp/ngc-constraints.txt
 
 # Optional DGX Spark GB10 aarch64 Paddle GPU wheel hook:
 ARG ENABLE_SPARK_GPU_PADDLE=false

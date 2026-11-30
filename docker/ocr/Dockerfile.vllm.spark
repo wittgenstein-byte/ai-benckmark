@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG BASE_VLLM_IMAGE=nvcr.io/nvidia/vllm:latest
+ARG BASE_VLLM_IMAGE=nvcr.io/nvidia/vllm:26.01-py3
 FROM ${BASE_VLLM_IMAGE}
 
 ARG TARGETARCH

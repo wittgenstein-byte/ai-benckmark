@@ -149,7 +149,7 @@ class DockerModelOrchestrator:
         hf_token: str | None = None,
     ) -> None:
         self.container_name = container_name
-        self.vllm_image = vllm_image or os.environ.get("VLLM_DOCKER_IMAGE", "nvcr.io/nvidia/vllm:latest")
+        self.vllm_image = vllm_image or os.environ.get("VLLM_DOCKER_IMAGE", "ocr-vllm-spark:latest")
         self.hf_token = hf_token or os.environ.get("HF_TOKEN", "")
 
     def stop_container(self) -> None:
@@ -209,6 +209,18 @@ class DockerModelOrchestrator:
             f"{cache_dir.resolve()}:/models",
             "-e",
             "HOME=/tmp",
+            "-e",
+            "USER=ocr",
+            "-e",
+            "LOGNAME=ocr",
+            "-e",
+            "XDG_CACHE_HOME=/tmp/.cache",
+            "-e",
+            "TRITON_CACHE_DIR=/tmp/triton",
+            "-e",
+            "VLLM_CACHE_ROOT=/tmp/vllm",
+            "-e",
+            "TORCHINDUCTOR_CACHE_DIR=/tmp/inductor",
             "-e",
             "HF_HOME=/models/hf",
         ])
