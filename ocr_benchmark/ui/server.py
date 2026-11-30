@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import mimetypes
+import os
 import shutil
 import threading
 import urllib.parse
@@ -35,12 +37,14 @@ class BenchmarkUIController:
         use_docker: bool = True,
         hf_token: str | None = None,
         initial_run_id: str | None = None,
+        ui_token: str | None = None,
     ) -> None:
         self.bench_config = bench_config
         self.models = models
         self.default_backend = default_backend
         self.use_docker = use_docker
         self.hf_token = hf_token
+        self.ui_token = ui_token if ui_token is not None else (os.environ.get("OCR_UI_TOKEN") or None)
 
         self._lock = threading.Lock()
         self._pause_event = threading.Event()
@@ -62,6 +66,14 @@ class BenchmarkUIController:
             }
             for name, spec in models.items()
         }
+
+    def verify_token(self, provided: str | None) -> bool:
+        """Verify X-UI-Token / Bearer token using constant-time comparison."""
+        if not self.ui_token:
+            return True
+        if not provided:
+            return False
+        return hmac.compare_digest(provided.strip(), self.ui_token)
 
     def _output_root(self) -> Path:
         root = Path(self.bench_config.output_dir)
@@ -363,61 +375,91 @@ def _index_html_bytes() -> bytes:
     return index_path.read_bytes()
 
 
+def _extract_token(headers: Any, query_token: str | None = None) -> str | None:
+    if headers is not None:
+        tok = headers.get("X-UI-Token") or headers.get("x-ui-token")
+        if tok:
+            return str(tok)
+        auth = headers.get("Authorization") or headers.get("authorization") or ""
+        if str(auth).lower().startswith("bearer "):
+            return str(auth)[7:].strip()
+    return query_token
+
+
 def create_fastapi_app(controller: BenchmarkUIController) -> Any:
     """Create FastAPI application when `fastapi` is available."""
-    from fastapi import Body, FastAPI, HTTPException  # type: ignore
+    from fastapi import Body, FastAPI, HTTPException, Request  # type: ignore
     from fastapi.responses import FileResponse, HTMLResponse  # type: ignore
 
     app = FastAPI(title="Thai OCR Benchmark Dashboard")
+
+    def _require_auth(request: Request, token: str | None = None) -> None:
+        provided = _extract_token(request.headers, query_token=token)
+        if not controller.verify_token(provided):
+            raise HTTPException(status_code=401, detail="Invalid or missing OCR_UI_TOKEN")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         return HTMLResponse(_index_html_bytes().decode("utf-8"))
 
+    @app.get("/api/auth-check")
+    def auth_check() -> dict[str, Any]:
+        return {"auth_required": bool(controller.ui_token)}
+
     @app.get("/api/status")
-    def status() -> dict[str, Any]:
+    def status(request: Request) -> dict[str, Any]:
+        _require_auth(request)
         return controller.get_status()
 
     @app.get("/api/runs")
-    def runs() -> dict[str, Any]:
+    def runs(request: Request) -> dict[str, Any]:
+        _require_auth(request)
         return {"runs": controller.list_runs()}
 
     @app.get("/api/leaderboard")
-    def leaderboard(run_id: str | None = None) -> dict[str, Any]:
+    def leaderboard(request: Request, run_id: str | None = None) -> dict[str, Any]:
+        _require_auth(request)
         return controller.get_leaderboard(run_id=run_id)
 
     @app.get("/api/commits")
-    def commits(run_id: str | None = None) -> dict[str, Any]:
+    def commits(request: Request, run_id: str | None = None) -> dict[str, Any]:
+        _require_auth(request)
         return controller.get_commits(run_id=run_id)
 
     @app.get("/api/pages")
-    def pages(run_id: str | None = None, model: str | None = None, filter: str = "all") -> dict[str, Any]:
+    def pages(request: Request, run_id: str | None = None, model: str | None = None, filter: str = "all") -> dict[str, Any]:
+        _require_auth(request)
         return controller.get_pages(run_id=run_id, model_name=model, page_filter=filter)
 
     @app.get("/api/pages/{doc_id}/diff")
-    def page_diff(doc_id: str, run_id: str | None = None, model: str | None = None) -> dict[str, Any]:
+    def page_diff(request: Request, doc_id: str, run_id: str | None = None, model: str | None = None) -> dict[str, Any]:
+        _require_auth(request)
         data = controller.get_page_diff(doc_id=doc_id, run_id=run_id, model_name=model)
         if data is None:
             raise HTTPException(status_code=404, detail="Page diff not found")
         return data
 
     @app.get("/api/media/{media_path:path}")
-    def media(media_path: str) -> FileResponse:
+    def media(request: Request, media_path: str, token: str | None = None) -> FileResponse:
+        _require_auth(request, token=token)
         resolved = controller.resolve_media_path(media_path)
         if resolved is None:
             raise HTTPException(status_code=404, detail="Media file not found")
         return FileResponse(resolved)
 
     @app.post("/api/control/start")
-    def control_start(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    def control_start(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        _require_auth(request)
         return controller.start_run(payload)
 
     @app.post("/api/control/pause")
-    def control_pause() -> dict[str, Any]:
+    def control_pause(request: Request) -> dict[str, Any]:
+        _require_auth(request)
         return controller.pause_run()
 
     @app.post("/api/control/resume")
-    def control_resume(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    def control_resume(request: Request, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        _require_auth(request)
         return controller.resume_run(payload)
 
     return app
@@ -425,7 +467,7 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
 
 def create_stdlib_http_server(
     controller: BenchmarkUIController,
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8080,
 ) -> ThreadingHTTPServer:
     """Create a pure-Python ThreadingHTTPServer fallback serving all Web UI endpoints."""
@@ -442,6 +484,13 @@ def create_stdlib_http_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _require_auth(self, query_token: str | None = None) -> bool:
+            provided = _extract_token(self.headers, query_token=query_token)
+            if controller.verify_token(provided):
+                return True
+            self._send_json({"detail": "Invalid or missing OCR_UI_TOKEN"}, HTTPStatus.UNAUTHORIZED)
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
@@ -454,6 +503,14 @@ def create_stdlib_http_server(
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path == "/api/auth-check":
+                self._send_json({"auth_required": bool(controller.ui_token)})
+                return
+
+            query_tok = (qs.get("token") or [None])[0]
+            if not self._require_auth(query_token=query_tok if path.startswith("/api/media/") else None):
                 return
 
             run_id = (qs.get("run_id") or [None])[0]
@@ -501,6 +558,8 @@ def create_stdlib_http_server(
             self._send_json({"detail": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._require_auth():
+                return
             parsed = urllib.parse.urlparse(self.path)
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(length) if length > 0 else b"{}"
@@ -525,7 +584,7 @@ def create_stdlib_http_server(
 
 def serve_ui(
     controller: BenchmarkUIController,
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8080,
 ) -> None:
     """Start the Web UI server using uvicorn/FastAPI if installed, else ThreadingHTTPServer."""

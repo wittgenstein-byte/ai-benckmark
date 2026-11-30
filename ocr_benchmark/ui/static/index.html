@@ -203,6 +203,7 @@
   <button class="primary" onclick="startRun()">Start New Run</button>
   <button class="warn" onclick="pauseRun()">Pause</button>
   <button class="good" onclick="resumeRun()">Resume Checkpoint</button>
+  <button onclick="promptUiToken()" title="ตั้งค่า OCR_UI_TOKEN">UI Token</button>
   <span id="runStateText" style="color:var(--muted);font-size:0.86rem;margin-left:auto;">Idle</span>
 </div>
 
@@ -299,8 +300,28 @@ function switchTab(name, btn) {
   if (name === 'diff') loadPages();
 }
 
-async function fetchJson(url, opts) {
-  const res = await fetch(url, opts);
+function getUiToken() {
+  return sessionStorage.getItem('ocr_ui_token') || '';
+}
+
+function promptUiToken() {
+  const cur = getUiToken();
+  const next = window.prompt('กรอก OCR_UI_TOKEN (ดูได้จาก grep ^OCR_UI_TOKEN .env บนเครื่อง DGX Spark):', cur);
+  if (next !== null) {
+    sessionStorage.setItem('ocr_ui_token', next.trim());
+    refreshRuns().then(() => { refreshStatus(); loadLeaderboard(); });
+  }
+}
+
+async function fetchJson(url, opts = {}) {
+  const tok = getUiToken();
+  const headers = Object.assign({}, opts.headers || {});
+  if (tok) headers['X-UI-Token'] = tok;
+  const res = await fetch(url, Object.assign({}, opts, {headers}));
+  if (res.status === 401) {
+    document.getElementById('runStateText').textContent = 'Auth Required: กดปุ่ม UI Token';
+    throw new Error('Unauthorized (OCR_UI_TOKEN required)');
+  }
   return await res.json();
 }
 
@@ -491,7 +512,7 @@ async function loadPageDiff(docId, model) {
     <div class="diff-box">${gtHtml}</div>
     <h4>ผล OCR (ไฮไลต์จุดผิดรายตัวอักษร)</h4>
     <div class="diff-box">${predHtml}</div>
-    ${d.diff_image_url ? `<h4>รูปภาพสรุปผลจากโฟลเดอร์ diff_images</h4><img class="diff-png" src="${d.diff_image_url}" alt="Diff PNG">` : ''}
+    ${d.diff_image_url ? `<h4>รูปภาพสรุปผลจากโฟลเดอร์ diff_images</h4><img class="diff-png" src="${d.diff_image_url}${getUiToken() ? '?token=' + encodeURIComponent(getUiToken()) : ''}" alt="Diff PNG">` : ''}
   `;
 }
 

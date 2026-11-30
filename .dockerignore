@@ -1,0 +1,29 @@
+# Secrets and environment files
+.env
+.env.*
+monitoring/.env
+*.pem
+*.key
+*.crt
+
+# Git and CI metadata
+.git
+.gitignore
+.github
+
+# Benchmark datasets, ephemeral model weights, and outputs
+ocr_benchmark_data/
+ocr_benchmark_outputs/
+benchmark_output/
+eda_output/
+etl_output/
+output/
+*.zip
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/

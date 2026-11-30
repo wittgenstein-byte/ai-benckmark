@@ -8,9 +8,11 @@ import os
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from dataclasses import fields
 from pathlib import Path
+from unittest.mock import patch
 
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
 from ocr_benchmark.dataset import (
@@ -54,7 +56,7 @@ class TestOCRConfig(unittest.TestCase):
                 "openthai2.0-qwen3.8-27b",
             ]
             self.assertEqual(list(models.keys()), expected_order)
-            self.assertEqual(models["typhoon-ocr-2"].base_url, "http://localhost:8123/v1")
+            self.assertEqual(models["typhoon-ocr-2"].base_url, "http://127.0.0.1:8123/v1")
             self.assertEqual(models["typhoon-ocr-2"].api_key, "test-secret")
         finally:
             os.environ.pop("VLLM_PORT", None)
@@ -91,7 +93,7 @@ class TestThaiNormalizationAndMetrics(unittest.TestCase):
         self.assertNotIn("latency_mean_ms", field_names)
 
         gt = "หนังสือราชการ เลขที่ 123/2569"
-        pred = "หนังสือราชการ เลขที 123/256"
+        pred = "หนังสือราชการ เลขที 123/2568"
         edits, dels, ins, subs, opcodes = char_edit_distance_and_opcodes(gt, pred)
         self.assertEqual(edits, 2)
         self.assertEqual(dels, 1)
@@ -290,6 +292,89 @@ class TestDiffImagesCheckpointResumePurgeAndUI(unittest.TestCase):
                 self.assertTrue(media_url.startswith("/api/media/"))
                 png_bytes = urllib.request.urlopen(f"{base}{media_url}").read()
                 self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class TestSecurityHardening(unittest.TestCase):
+    def test_dockerignore_excludes_secrets_and_data(self) -> None:
+        dockerignore = Path(".dockerignore")
+        self.assertTrue(dockerignore.exists())
+        lines = {line.strip() for line in dockerignore.read_text(encoding="utf-8").splitlines() if line.strip()}
+        for required in (".env", ".git", "ocr_benchmark_data/", "ocr_benchmark_outputs/"):
+            self.assertIn(required, lines)
+
+    def test_env_var_default_expansion_and_localhost_binding(self) -> None:
+        os.environ.pop("VLLM_PORT", None)
+        _, models_default = load_ocr_config("configs/ocr_models.json")
+        self.assertEqual(models_default["typhoon-ocr-2"].base_url, "http://127.0.0.1:8000/v1")
+
+        os.environ["VLLM_PORT"] = "8999"
+        try:
+            _, models_custom = load_ocr_config("configs/ocr_models.json")
+            self.assertEqual(models_custom["typhoon-ocr-2"].base_url, "http://127.0.0.1:8999/v1")
+        finally:
+            os.environ.pop("VLLM_PORT", None)
+
+    def test_orchestrator_enforces_loopback_and_non_empty_api_key(self) -> None:
+        from ocr_benchmark.lifecycle import DockerModelOrchestrator
+
+        spec = OCRModelSpec(
+            name="typhoon-ocr-2",
+            display_name="Typhoon",
+            engine_type="vllm_vision",
+            hf_repo_id="typhoon-ai/typhoon-ocr2-2b",
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="EMPTY",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            orch = DockerModelOrchestrator(vllm_image="ocr-vllm-spark:latest")
+            recorded_cmds: list[list[str]] = []
+
+            class _FakeResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def _fake_run(cmd, **kwargs):
+                recorded_cmds.append(cmd)
+                return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+            os.environ.pop("OCR_DOCKER_NETWORK", None)
+            os.environ.pop("VLLM_API_KEY", None)
+            with patch("ocr_benchmark.lifecycle.subprocess.run", side_effect=_fake_run), \
+                 patch("ocr_benchmark.lifecycle.urllib.request.urlopen", return_value=_FakeResp()):
+                orch.start_vllm_for_model(spec, cache_dir, ready_timeout_s=5.0)
+
+            docker_run_cmd = [c for c in recorded_cmds if len(c) > 2 and c[0] == "docker" and c[1] == "run"][0]
+            self.assertIn("127.0.0.1:8000:8000", docker_run_cmd)
+            self.assertNotEqual(spec.api_key, "EMPTY")
+            self.assertGreaterEqual(len(spec.api_key), 32)
+            self.assertIn(f"VLLM_API_KEY={spec.api_key}", docker_run_cmd)
+
+    def test_ui_token_auth_enforced_when_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = OCRBenchmarkConfig(data_dir=str(tmp_path / "data"), output_dir=str(tmp_path / "out"))
+            m = OCRModelSpec(name="tesseract5-tha", display_name="Tesseract", engine_type="mock")
+            ctrl = BenchmarkUIController(cfg, {m.name: m}, ui_token="secret-test-token")
+            server = create_stdlib_http_server(ctrl, host="127.0.0.1", port=0)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_address[1]}"
+                auth_chk = json.loads(urllib.request.urlopen(f"{base}/api/auth-check").read().decode("utf-8"))
+                self.assertTrue(auth_chk["auth_required"])
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/status")
+                self.assertEqual(ctx.exception.code, 401)
+
+                req = urllib.request.Request(f"{base}/api/status", headers={"X-UI-Token": "secret-test-token"})
+                ok_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertIn("models", ok_data)
             finally:
                 server.shutdown()
                 server.server_close()

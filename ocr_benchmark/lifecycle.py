@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import subprocess
 import time
@@ -169,6 +170,17 @@ class DockerModelOrchestrator:
         model_path_in_cache = cache_dir / "model"
         serve_target = "/models/model" if model_path_in_cache.exists() else spec.hf_repo_id
 
+        # Enforce non-empty VLLM_API_KEY so vLLM never runs unauthenticated
+        api_key = spec.api_key if spec.api_key and spec.api_key.upper() != "EMPTY" else os.environ.get("VLLM_API_KEY", "")
+        if not api_key or api_key.upper() == "EMPTY":
+            if os.environ.get("ALLOW_INSECURE_EMPTY_VLLM_KEY") == "true":
+                api_key = "EMPTY"
+            else:
+                api_key = secrets.token_hex(24)
+        spec.api_key = api_key
+
+        docker_network = os.environ.get("OCR_DOCKER_NETWORK", "").strip()
+
         cmd = [
             "docker",
             "run",
@@ -179,13 +191,29 @@ class DockerModelOrchestrator:
             "--gpus",
             "all",
             "--ipc=host",
-            "-p",
-            f"{host_port}:8000",
+            "--security-opt",
+            "no-new-privileges:true",
+        ]
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            cmd.extend(["-u", f"{os.getuid()}:{os.getgid()}"])
+        if docker_network:
+            cmd.extend(["--network", docker_network])
+            spec.base_url = f"http://{self.container_name}:8000/v1"
+            health_url = f"http://{self.container_name}:8000/v1/models"
+        else:
+            cmd.extend(["-p", f"127.0.0.1:{host_port}:8000"])
+            health_url = f"http://127.0.0.1:{host_port}/v1/models"
+
+        cmd.extend([
             "-v",
             f"{cache_dir.resolve()}:/models",
             "-e",
+            "HOME=/tmp",
+            "-e",
             "HF_HOME=/models/hf",
-        ]
+        ])
+        if api_key and api_key.upper() != "EMPTY":
+            cmd.extend(["-e", f"VLLM_API_KEY={api_key}"])
         if self.hf_token:
             cmd.extend(["-e", f"HF_TOKEN={self.hf_token}"])
         cmd.extend([self.vllm_image, "vllm", "serve", serve_target, *spec.vllm_serve_args])
@@ -195,7 +223,6 @@ class DockerModelOrchestrator:
         if proc.returncode != 0:
             raise RuntimeError(f"Failed to start vLLM container for {spec.name}: {proc.stderr.strip()}")
 
-        health_url = f"http://127.0.0.1:{host_port}/v1/models"
         deadline = start_t + ready_timeout_s
         while time.perf_counter() < deadline:
             try:

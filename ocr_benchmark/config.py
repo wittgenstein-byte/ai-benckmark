@@ -4,11 +4,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from llm_benchmark.config import _expand_env_vars
+_ENV_VAR_DEFAULT_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env_vars_with_defaults(value: Any) -> Any:
+    """Recursively expand ${VAR:-default} and ${VAR} placeholders in config values."""
+    if isinstance(value, str):
+        def _repl(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            default_val = match.group(2) if match.group(2) is not None else ""
+            env_val = os.environ.get(var_name)
+            return env_val if env_val not in (None, "") else default_val
+
+        return _ENV_VAR_DEFAULT_RE.sub(_repl, value)
+    if isinstance(value, dict):
+        return {k: _expand_env_vars_with_defaults(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_env_vars_with_defaults(v) for v in value]
+    return value
 
 
 @dataclass
@@ -21,7 +40,7 @@ class OCRModelSpec:
     hf_repo_id: str = ""
     revision: str = "main"
     container_group: str = "ocr-pipelines"  # "vllm-spark" or "ocr-pipelines"
-    base_url: str = "http://localhost:8000/v1"
+    base_url: str = "http://127.0.0.1:8000/v1"
     api_key: str = "EMPTY"
     vllm_serve_args: list[str] = field(default_factory=list)
     system_prompt: str = ""
@@ -35,7 +54,7 @@ class OCRModelSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "OCRModelSpec":
-        expanded = _expand_env_vars(data)
+        expanded = _expand_env_vars_with_defaults(data)
         name = str(expanded["name"])
         return cls(
             name=name,
@@ -44,7 +63,7 @@ class OCRModelSpec:
             hf_repo_id=str(expanded.get("hf_repo_id", "")),
             revision=str(expanded.get("revision", "main")),
             container_group=str(expanded.get("container_group", "ocr-pipelines")).lower(),
-            base_url=str(expanded.get("base_url", "http://localhost:8000/v1")).rstrip("/"),
+            base_url=str(expanded.get("base_url", "http://127.0.0.1:8000/v1")).rstrip("/"),
             api_key=str(expanded.get("api_key", "EMPTY")) or "EMPTY",
             vllm_serve_args=[str(x) for x in expanded.get("vllm_serve_args", [])],
             system_prompt=str(expanded.get("system_prompt", "")),
@@ -86,7 +105,7 @@ class OCRBenchmarkConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "OCRBenchmarkConfig":
-        expanded = _expand_env_vars(data)
+        expanded = _expand_env_vars_with_defaults(data)
         return cls(
             dataset_id=str(expanded.get("dataset_id", "narawit16/thai-govern-test-ocr")),
             only_human_verified=bool(expanded.get("only_human_verified", True)),

@@ -104,9 +104,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--serve-ui",
         action="store_true",
-        help="Launch the Web UI dashboard on --host:--port (default 0.0.0.0:8080).",
+        help="Launch the Web UI dashboard on --host:--port (default 127.0.0.1:8080).",
     )
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Web UI bind host (default: 0.0.0.0).")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Web UI bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8080, help="Web UI port (default: 8080).")
     return parser.parse_args(argv)
 

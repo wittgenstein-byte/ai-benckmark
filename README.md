@@ -168,7 +168,7 @@ Benchmark 9 Thai OCR & VLM models on [`narawit16/thai-govern-test-ocr`](https://
    chmod +x scripts/ocr/*.sh
    ./scripts/ocr/setup_dgx_spark.sh
    ```
-   *(Edit `.env` to set `HF_TOKEN=...` if pulling gated models.)*
+   *(The setup script enforces `.dockerignore`, generates strong random `VLLM_API_KEY` & `OCR_UI_TOKEN` secrets in `.env` with `chmod 600`, runs containers with non-root `UID:GID`, and binds Web UI & vLLM strictly to `127.0.0.1` / the internal `ocr-bench-net` bridge. Edit `.env` to set `HF_TOKEN=...` if pulling gated models, and copy your UI token via `grep ^OCR_UI_TOKEN .env`.)*
 3. From Windows, open the SSH tunnel to Web UI (`http://localhost:8080`):
    ```powershell
    .\scripts\ocr\connect_ocr_tunnel.ps1 -Target user@<dgx-spark-ip>
