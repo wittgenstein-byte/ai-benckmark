@@ -187,6 +187,41 @@ def clean_latex_inline_markup(text: str) -> str:
     return out
 
 
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_ANNOTATION_KEYWORDS = (
+    r"signed|signature|sign|qr[\s_-]*code|qr|bar[\s_-]*code|barcode|"
+    r"stamp|seal|logo|garuda|emblem|image|img|figure|fig|photo|picture|icon|"
+    r"chart|diagram|handwrit(?:ing|ten)|scribble|illegible|unreadable|unclear|"
+    r"redacted|masked|blank|empty|checkbox|checked|unchecked|tick|watermark|"
+    r"ลายเซ็น|ลายมือชื่อ|ลงนาม|ตราประทับ|ตรายาง|ตราครุฑ|ครุฑ|"
+    r"คิวอาร์โค้ด|บาร์โค้ด|โลโก้|รูปภาพ|ภาพประกอบ|อ่านไม่ออก|ไม่ชัดเจน"
+)
+_ANNOTATION_BRACKET_RE = re.compile(
+    r"\[\s*(?:" + _ANNOTATION_KEYWORDS + r")(?:\s*[:\-][^\]]*)?\s*\]",
+    flags=re.IGNORECASE,
+)
+_ANNOTATION_ANGLE_RE = re.compile(
+    r"<\s*(?:signed|signature|qr[\s_-]*code|bar[\s_-]*code|stamp|seal|logo|garuda|illegible|unreadable|blank)\s*>",
+    flags=re.IGNORECASE,
+)
+_SPACED_DOTS_LEADER_RE = re.compile(r"(?:\.\s+){2,}\.?")
+_MULTI_DOT_LEADER_RE = re.compile(r"\.{2,}|[\u2026\u22ef\ufe19]+|_{2,}|~{2,}|={2,}")
+_HYPHEN_DASH_RE = re.compile(r"[-\u2010-\u2015\u2212\ufe58\ufe63\uff0d]+")
+
+
+def clean_ocr_eval_artifacts(text: str) -> str:
+    """Remove non-text placeholder tags ([SIGNED], [QRCODE]), dotted fill leaders, and hyphens/dashes."""
+    if not text:
+        return ""
+    out = _MD_IMAGE_RE.sub(" ", text)
+    out = _ANNOTATION_BRACKET_RE.sub(" ", out)
+    out = _ANNOTATION_ANGLE_RE.sub(" ", out)
+    out = _SPACED_DOTS_LEADER_RE.sub(" ", out)
+    out = _MULTI_DOT_LEADER_RE.sub(" ", out)
+    out = _HYPHEN_DASH_RE.sub(" ", out)
+    return out
+
+
 def normalize_thai_chars(text: str) -> str:
     """Normalize Thai Unicode NFC, decomposed SARA AM, zero-width chars, and whitespace."""
     if not text:
@@ -229,6 +264,7 @@ def flatten_markup_to_text(text: str, table_mode: str = "row_major") -> str:
     out = _MD_HEADING_RE.sub("", out)
     out = _MD_BULLET_RE.sub("", out)
     out = _MD_EMPHASIS_RE.sub("", out)
+    out = clean_ocr_eval_artifacts(out)
     return out
 
 

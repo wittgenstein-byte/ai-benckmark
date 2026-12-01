@@ -10,6 +10,7 @@ from typing import Any
 
 from ocr_benchmark.normalize import (
     clean_latex_inline_markup,
+    clean_ocr_eval_artifacts,
     normalize_thai_chars,
     read_balanced_braces,
     strip_thinking_and_fences,
@@ -159,7 +160,7 @@ def join_thai_multiline_fragments(fragments: list[str], join_mode: str = "smart_
     """Join continuation line fragments belonging to the same table cell."""
     cleaned_parts: list[str] = []
     for frag in fragments:
-        cleaned = normalize_thai_chars(clean_latex_inline_markup(frag))
+        cleaned = normalize_thai_chars(clean_ocr_eval_artifacts(clean_latex_inline_markup(frag)))
         if cleaned:
             cleaned_parts.append(cleaned)
     if not cleaned_parts:
@@ -393,17 +394,24 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         prev_width = sum(cs for _, _, cs in prev_group[0].cells)
         curr_width = sum(cs for _, _, cs in prow.cells)
         curr_texts = [join_thai_multiline_fragments(frags, join_mode=join_mode) for frags, _, _ in prow.cells]
+        curr_raw_clean = [normalize_thai_chars(clean_latex_inline_markup(" ".join(frags))) for frags, _, _ in prow.cells]
         sub_depth = len(prev_group)
         covered_cols = {c_idx for c_idx, (_, rs, _) in enumerate(prev_group[0].cells) if rs > sub_depth}
         unspanned_indices = [i for i in range(len(curr_texts)) if i not in covered_cols]
-        unspanned_empty = sum(1 for i in unspanned_indices if not curr_texts[i])
-        col0_not_covered_and_empty = (0 not in covered_cols) and len(curr_texts) > 0 and not curr_texts[0]
+        unspanned_raw_empty = sum(1 for i in unspanned_indices if not curr_raw_clean[i])
+        col0_not_covered_and_empty = (0 not in covered_cols) and len(curr_raw_clean) > 0 and not curr_raw_clean[0]
+        starts_new_item = bool(curr_texts and re.match(r"^\s*(?:\d+[.)]|\(\d+\))", curr_texts[0]))
 
         should_merge = False
         if not prow.had_rule_before and curr_width == prev_width:
             if col0_not_covered_and_empty:
                 should_merge = True
-            elif unspanned_empty > 0 and len(unspanned_indices) >= 2 and unspanned_empty >= max(1, len(unspanned_indices) // 2):
+            elif (
+                not starts_new_item
+                and unspanned_raw_empty > 0
+                and len(unspanned_indices) >= 2
+                and unspanned_raw_empty >= max(1, len(unspanned_indices) // 2)
+            ):
                 should_merge = True
         if should_merge:
             prev_group.append(prow)
@@ -684,6 +692,7 @@ def _clean_plain_segment(raw_seg: str) -> str:
     out = re.sub(r"^\s*#{1,6}\s+", "", out, flags=re.MULTILINE)
     out = re.sub(r"^\s*[-*+]\s+", "", out, flags=re.MULTILINE)
     out = re.sub(r"\*\*|__|\*", "", out)
+    out = clean_ocr_eval_artifacts(out)
     return normalize_thai_chars(out)
 
 
