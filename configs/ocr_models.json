@@ -196,7 +196,7 @@
       "hf_repo_id": "",
       "revision": "main",
       "container_group": "ocr-pipelines",
-      "concurrency": 2,
+      "concurrency": 1,
       "engine_options": {
         "lang": ["th", "en"],
         "use_gpu": true
@@ -237,11 +237,11 @@
         "--dtype",
         "bfloat16",
         "--max-model-len",
-        "4096",
+        "16384",
         "--max-num-batched-tokens",
         "2048",
         "--gpu-memory-utilization",
-        "0.49",
+        "0.65",
         "--max-num-seqs",
         "1",
         "--enforce-eager",
@@ -256,9 +256,10 @@
       "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, explain, or omit any text.",
       "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim.",
       "temperature": 0.0,
-      "max_tokens": 2048,
+      "max_tokens": 8192,
       "concurrency": 1,
       "extra_body": {
+        "repetition_penalty": 1.05,
         "chat_template_kwargs": {
           "enable_thinking": false
         }

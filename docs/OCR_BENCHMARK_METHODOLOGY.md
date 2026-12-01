@@ -1,0 +1,121 @@
+# ระเบียบวิธีและการตั้งค่าการวัดผล Thai Government OCR Benchmark (9 Models)
+
+เอกสารนี้สรุปรายละเอียดเชิงเทคนิคของระบบวัดผล OCR เอกสารราชการไทย (**9 โมเดล**) ตั้งแต่การคัดเลือกชุดข้อมูล การตั้งค่าเฉพาะของแต่ละโมเดล ขั้นตอน Pre-processing / Post-processing ไปจนถึงสูตรคำนวณตัวชี้วัดแบบ 2 แกน (Two-Track Evaluation) และข้อสังเกตด้านความยุติธรรมในการเปรียบเทียบ
+
+---
+
+## 1. ภาพรวมระบบและสภาพแวดล้อมการทดสอบ
+
+- **รูปแบบการทำงาน (Ephemeral Pull → Serve → Purge)**: เพื่อไม่ให้โมเดลขนาดใหญ่แย่งหน่วยความจำกัน ระบบจะดาวน์โหลด weights ทีละโมเดลเข้า `ephemeral_cache/`, รันทดสอบพร้อมบันทึก checkpoint ทุก **20 หน้า**, สร้างภาพ Diff / Bounding-Box Overlay แล้วหยุด container พร้อมลบ weights คืนพื้นที่ดิสก์ก่อนเริ่มโมเดลถัดไป (`purge_weights_after_model: true`)
+- **เครื่องทดสอบเป้าหมาย**: NVIDIA DGX Spark (`aarch64` / GB10 Unified Memory 128 GB)
+- **Runtime Container หลัก**:
+  - `ocr-vllm-spark:latest`: `vLLM 0.32.0`, `transformers 5.19.0`, `huggingface_hub 1.33.0`, CUDA 13.0 (สำหรับกลุ่มโมเดล VLM / OpenThai OCR MD)
+  - `ocr-pipelines-spark:latest`: Python venv (`system-site-packages`) สำหรับ Tesseract 5, AksonOCR-Lite, Docling + EasyOCR และ PaddleOCR PP-OCRv5 Thai
+- **การอุ่นเครื่องและ Timeout**: `warmup_pages: 2` หน้า (ไม่รวมในสถิติ), `request_timeout_s: 300.0` วินาที/หน้า
+
+---
+
+## 2. ชุดข้อมูลทดสอบและวิธีสุ่มตัวอย่าง (Test Dataset & Sampling)
+
+อ้างอิงจาก [dataset.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/dataset.py) และ [ocr_models.yaml](file:///c:/Users/narawit.s/dev/benchmark/configs/ocr_models.yaml):
+
+- **ชุดข้อมูล**: `narawit16/thai-govern-test-ocr` (Hugging Face)
+- **การคัดกรอง Ground Truth**: ใช้เฉพาะหน้าที่ผ่านการตรวจทานโดยมนุษย์ (`only_human_verified: true`, `gt_status = "human_verified"`) ซึ่งคัดกรองได้ทั้งหมด **772 หน้า** จาก 7 configs ของชุดข้อมูล
+- **การสุ่มตัวอย่าง (Proportional Stratified Sampling)**:
+  - สุ่มคัดเลือก **100 หน้า** ด้วย `sample_seed: 42` โดยแบ่งโควตาตามสัดส่วนจำนวนหน้าของแต่ละ config (largest-remainder allocation) เพื่อให้ตัวแทนเอกสารราชการทุกหมวดหมู่ครบถ้วน
+  - ทุกโมเดลรันบน **100 หน้าเดียวกันทั้งหมด** (เก็บ manifest และไฟล์ภาพ PNG ไว้ใน `ocr_benchmark_data/dataset_100/`)
+  - รองรับการแก้ไข Ground Truth เพิ่มเติมผ่าน `gt_overrides.json` และการคำนวณคะแนนใหม่แบบ offline (`--re-evaluate`)
+
+---
+
+## 3. รายชื่อโมเดล ความเชี่ยวชาญเฉพาะทาง และ Configuration
+
+อ้างอิงจาก [ocr_models.yaml](file:///c:/Users/narawit.s/dev/benchmark/configs/ocr_models.yaml) และ [ocr_models.json](file:///c:/Users/narawit.s/dev/benchmark/configs/ocr_models.json):
+
+| ลำดับ | ชื่อโมเดล (`name`) | ความเชี่ยวชาญเฉพาะทาง / สถาปัตยกรรม | Runtime / Precision | `concurrency` | Context / Max Tokens | พารามิเตอร์สำคัญ |
+|---:|---|---|---|---|---|---|
+| 1 | `tesseract5-tha` | **Classic CPU OCR** — เน้นข้อความพิมพ์มาตรฐาน ภาษาไทย+อังกฤษ (`tessdata_best`) | CLI (`tesseract`) CPU | `8` | - | `--oem 1 --psm 3 -l tha+eng` |
+| 2 | `akson-ocr-lite` | **Lightweight Thai ONNX OCR** — โมเดลขนาดเล็กเฉพาะภาษาไทย รันบน ONNXRuntime | Python/CLI (`aksonocr`) ONNX | `4` | - | `Remtir/AksonOCR-Lite` |
+| 3 | `openthai-ocr-md-2.0` | **Document Parser VLM (0.63B)** — Fine-tune จาก Nemotron Parse สำหรับเอกสารไทย-อังกฤษ แปลงเป็น Markdown + HTML Table + BBox | `vLLM` (BF16) | `8` | `16384` / `8192` | `rev: v2.0.0`, `gpu_util: 0.25`, `max_num_seqs: 16`, `rep_penalty: 1.1`, `top_k: 1` |
+| 4 | `openthai-ocr-md-2.1` | **Document Parser VLM (0.63B v2.1)** — รุ่นอัปเกรดของ OpenThai OCR Markdown รองรับตารางซับซ้อนและภาพถ่ายเอกสาร | `vLLM` (BF16) | `8` | `16384` / `8192` | `iapp/OpenThai2.1-OCR-Markdown-20261118`, `gpu_util: 0.25`, `max_num_seqs: 16` |
+| 5 | `typhoon-ocr-2` | **Thai Layout & Document VLM (2B)** — เชี่ยวชาญการแยก Layout 13 ประเภท (header, title, table, formula, footer ฯลฯ) พร้อมพิกัด BBox | `vLLM` (BF16) | `8` | `40960` / `16384` | `gpu_util: 0.35`, `--enforce-eager`, `enable_thinking: false` |
+| 6 | `qwen36-35b-a3b-vlm` | **General Frontier MoE VLM (35B-A3B)** — โมเดลวิชันอเนกประสงค์ขนาดใหญ่ ความเข้าใจบริบทและตารางสูง | `vLLM` (BF16) | `6` | `16384` / `8192` | `gpu_util: 0.85` (auto-clamp ตาม RAM), `max_num_seqs: 16`, `min_free_mem: 76 GB` |
+| 7 | `docling-easyocr` | **Layout Pipeline + EasyOCR (`th+en`)** — ใช้ Docling `DocumentConverter` จัดโครงสร้างเอกสารและส่งออกเป็น Markdown | Python (`docling` + `easyocr`) | `2` | - | `use_gpu: true` (เปิด GPU อัตโนมัติเมื่อ `torch.cuda.is_available()`) |
+| 8 | `paddleocr-ppocrv5-thai` | **Modern 2-Stage Pipeline OCR** — แยก Detector (`PP-OCRv5_server_det`) + Thai Recognizer (`th_PP-OCRv5_mobile_rec`) | ONNXRuntime CPU (`4 threads`) | `4` | - | ปิด orientation/unwarping (`False`), เรียง BBox ตาม Reading Order |
+| 9 | `openthai2.0-qwen3.8-27b` | **Thai-Adapted Large VLM (27B)** — โมเดลวิชันขนาดใหญ่ที่ปรับจูนภาษาไทยและเอกสารเฉพาะทาง | `vLLM` (BF16) | `1` | `16384` / `8192` | `gpu_util: 0.65`, `max_num_seqs: 1`, `max_batched_tokens: 2048`, `rep_penalty: 1.05`, `--enforce-eager`, `min_free_mem: 60 GB` |
+
+> **หมายเหตุ**: ทุกโมเดลที่ใช้ VLM/LLM ตั้งค่า `temperature: 0.0` (Deterministic greedy decoding) และ `--limit-mm-per-prompt '{"image": 1}'`
+
+---
+
+## 4. ขั้นตอน Pre-processing และ Prompt Engineering
+
+อ้างอิงจาก [engines.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/engines.py):
+
+1. **กลุ่ม Traditional / Pipeline OCR**:
+   - **Tesseract 5**: ส่งไฟล์ภาพ PNG เข้า `tesseract <image> stdout -l tha+eng --oem 1 --psm 3 tsv` โดยตรง
+   - **AksonOCR-Lite**: ส่ง path ภาพเข้า `aksonocr.ocr(image_path)` (หรือ CLI fallback)
+   - **Docling + EasyOCR**: ส่งภาพเข้า `DocumentConverter` ของ Docling โดยกำหนด `PdfPipelineOptions` / `ImageFormatOption` ให้เปิด `do_ocr = True` ด้วย `EasyOcrOptions(lang=["th", "en"])`
+   - **PaddleOCR PP-OCRv5 Thai**: รันผ่าน `PaddleOCR` ด้วย `ONNXRuntime` (`CPUExecutionProvider`, `graph_optimization_level: 99`, `intra_op_num_threads: 4`), ปิดโมดูลหมุน/ดัดภาพ (`use_doc_orientation_classify=False`, `use_doc_unwarping=False`, `use_textline_orientation=False`)
+2. **กลุ่ม OpenThai OCR Markdown 2.0 & 2.1 (`openthai_md`)**:
+   - แปลงภาพเป็น Base64 Data URL และส่ง Prompt มาตรฐานของสถาปัตยกรรม Nemotron-Parse:
+     `</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>`
+   - ใช้ `repetition_penalty: 1.1`, `top_k: 1`, `skip_special_tokens: false` เพื่อให้ได้ทั้งข้อความ Markdown, ตาราง HTML และพิกัด `<x_...><y_...><class_...>`
+3. **กลุ่ม General / Thai VLMs (`vllm_vision`)**:
+   - **Typhoon OCR 2**: ใช้ User Prompt ให้สกัด Layout เป็น JSON (`bbox`, `category` ใน 13 หมวดหมู่, และ `text`; ถ้าเป็น `figure` ให้ `text` เป็นสตริงว่าง) พร้อมปิด thinking (`enable_thinking: false`)
+   - **Qwen3.6-35B-A3B & OpenThai 2.0 Qwen3.8-27B**: ใช้ System/User Prompt แบบ **Strict Verbatim OCR** กำชับให้อ่านทุกคำ ตัวเลข เครื่องหมายวรรคตอน และเซลล์ในตารางตามลำดับการอ่านจริง โดยห้ามสรุป แปล หรือละข้อความ พร้อมปิด thinking (`enable_thinking: false`)
+
+---
+
+## 5. ขั้นตอน Post-processing และ Canonical Normalization
+
+เพื่อให้การเทียบความแม่นยำระหว่างโมเดลที่ตอบเป็น **Plain Text**, **Markdown**, **HTML Table**, **LaTeX Table**, หรือ **JSON Layout** มีมาตรฐานเดียวกัน ระบบประมวลผล 2 ขั้นตอนดังนี้ ([engines.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/engines.py) และ [normalize.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/normalize.py)):
+
+### 5.1 Adapter Post-processing (ต่อโมเดล)
+- **Tesseract 5 & PaddleOCR**: ดึงกล่องข้อความระดับคำ/บรรทัดมาจัดเรียงลำดับการอ่านใหม่จาก **บน-ลง-ล่าง** และ **ซ้าย-ไป-ขวา** (`sort_ocr_boxes_reading_order` / `join_reading_order_lines`) โดยจัดกลุ่มบรรทัดเดียวกันด้วยเกณฑ์ระยะห่างแกน Y ไม่เกิน `max(0.5 * median_box_height, 8.0 px)`
+- **OpenThai OCR MD 2.0 / 2.1**: แยกพิกัด `<x_...><y_...>` และ `<class_...>` ออกจากข้อความสำหรับวาด BBox Overlay และแปลง tag แสดงผลให้สะอาด
+- **Typhoon OCR 2**: หากผลลัพธ์อยู่ในรูป JSON array/dict ของ layout blocks จะดึงฟิลด์ `text` มาต่อเรียงกันและเก็บ `bbox`/`polygon` ไว้แสดงผลบนภาพ
+- **VLM Streaming**: ตัด reasoning block `<think>...</think>` และ outer code fence (` ```...``` `) ออก
+
+### 5.2 Canonical Normalization ก่อนคิดคะแนน (Track 1)
+1. **ล้าง Non-text Artifacts**: ลบ tag แทนสัญลักษณ์ที่ไม่ใช่ข้อความ เช่น `[SIGNED]`, `[QRCODE]`, `[ตราครุฑ]`, `[ลายเซ็น]`, `<signature>`, รูป Markdown `![]()`, เส้นจุดไข่ปลาเติมคำ (`...`, `…`) และขีด/ยัติภังค์ซ้ำ (`-`, `—`)
+2. **ยุบตาราง (LaTeX / HTML / Markdown Table Flattening)**:
+   - ถอดคำสั่ง LaTeX (`\textbf{}`, `\multicolumn`, `\multirow`, `\hline`, math `$...$` ฯลฯ) และ HTML tags
+   - เชื่อมบรรทัดย่อยภายในเซลล์เดียวกันไม่ให้ขาดคำ
+   - ใช้ **Adaptive Grid Order** เลือกลำดับการอ่านตาราง (`row_major` เทียบ `col_major`) ที่สอดคล้องกับ Ground Truth ของหน้านั้นที่สุด เพื่อไม่ให้โมเดลที่อ่านตารางถูกเนื้อหาถูกปรับตกเพราะทิศทางอ่านคอลัมน์ต่างกัน
+3. **ปรับมาตรฐานอักขระไทย (Thai Unicode Canonicalization)**:
+   - แปลงเป็น **Unicode NFC**
+   - รวมสระอำที่ถูกแยก (`\u0e4d\u0e32` → `\u0e33`)
+   - ลบ zero-width characters (`\u200b`, `\u200c`, `\u200d`, `\ufeff`, `\u2060`) และยุบช่องว่าง/ขึ้นบรรทัดใหม่ให้เป็น single space
+
+---
+
+## 6. ตัวชี้วัดการประเมินผล 2 แกน (Two-Track Evaluation Metrics)
+
+อ้างอิงจาก [metrics.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/metrics.py) และ [report.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/report.py):
+
+### แกนที่ 1: ความแม่นยำการอ่านข้อความ (Text Recognition Accuracy)
+- **Micro CER (%)**: $\frac{\sum \text{char\_edits}}{\max(\sum \text{gt\_chars}, 1)} \times 100$ (วัดระดับ corpus รวมทั้ง 100 หน้า) และ **Raw CER (%)** (เทียบก่อน strip markup)
+- **Char Accuracy (%)**: $\max\left(0, 1 - \frac{\sum \text{char\_edits}}{\max(\sum \text{gt\_chars}, \sum \text{pred\_chars}, 1)}\right) \times 100$
+- **Micro Thai WER (%)** และ **Word F1 (%)**: ตัดคำภาษาไทยด้วย `pythainlp.tokenize.word_tokenize(..., engine="newmm")` (หากไม่มี PyThaiNLP จะใช้ syllable regex fallback) แล้วคำนวณ Word Levenshtein distance และ Order-invariant Word Multiset F1
+- **การแยกข้อความตกหล่นจริง (`True Deletions`) ออกจากข้อความสลับตำแหน่ง (`Relocated Chars`)**: ใช้ 4-gram index จับคู่ท่อนข้อความที่ `delete` กับ `insert` เพื่อแยกกรณีโมเดลอ่านข้อความครบแต่เรียงลำดับ block ต่างจาก GT ออกจากการตกหล่นจริง
+- **Completeness Ratio & Recall Warning**: สัดส่วนความยาว `pred_chars / gt_chars` พร้อมธงเตือนเมื่อ `completeness < 0.85` (สำหรับหน้าที่ `gt_chars >= 20`)
+
+### แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy)
+- **TEDS (%)** และ **TEDS-Struct (%)**: สกัดโครงสร้างตาราง (HTML/Markdown/LaTeX) แล้วคำนวณ Tree Edit Distance-based Similarity เฉพาะหน้าที่มีตารางใน Ground Truth (หาก Ground Truth เป็นข้อความแบน จะแสดง `N/A`)
+- **Table Parse Validity (%)**: สัดส่วนหน้าที่โมเดลสร้างตารางออกมาแล้วโครงสร้าง tag/column ถูกต้องสมบูรณ์
+
+### แกนความเร็วและทรัพยากร (Speed & Resource Efficiency)
+- **Per-page Latency (รายงานเฉพาะ `p95`)**: `latency_p95_ms` / `latency_p95_s` ต่อหน้า และ `ttft_p95_ms` (Time-to-First-Token สำหรับ VLM แบบ streaming)
+- **Throughput**: `pages_per_min`, `pages_per_day`, และ `avg_decode_tps` (tokens/sec)
+- **Resource & Storage**: Peak RAM/VRAM ที่ใช้งานจริง, เวลาโหลด weights (`pull_time_s`), เวลาพร้อมเสิร์ฟ (`load_ready_time_s`), และพื้นที่ดิสก์ที่ลบคืนหลังจบโมเดล (`purged_freed_gb`)
+
+---
+
+## 7. หมายเหตุด้านความยุติธรรมในการเปรียบเทียบ (Fairness Notes)
+
+1. **ความแม่นยำ (Accuracy) ยุติธรรมเท่าเทียมกัน 100%**: ทุกโมเดลทดสอบบนเอกสาร **100 หน้าเดียวกัน (`seed=42`)**, ใช้เกณฑ์ Normalize และ Two-Track Metrics เดียวกันทั้งหมด และตั้งค่า `temperature: 0.0`
+2. **ความเร็ว (Speed / Throughput) สะท้อนข้อจำกัดของเครื่องจริง (Practical Deployment Throughput)**:
+   - ค่า `concurrency` ตั้งต่างกัน (`1` ถึง `8`) ตามขนาดโมเดลและหน่วยความจำที่รองรับได้บนเครื่อง DGX Spark 128 GB ที่แชร์ใช้งานร่วมกับ service อื่น
+   - `openthai2.0-qwen3.8-27b` ถูกจำกัดเป็น `concurrency: 1`, `--max-model-len 16384`, `max_tokens: 8192` และเปิด `--enforce-eager` (เช่นเดียวกับ `typhoon-ocr-2` ที่ใช้ `--enforce-eager` บน `vLLM 0.32.0`)
+   - ดังนั้นค่า **`pages_per_min` / `pages_per_day`** จึงเป็นการวัด **กำลังการผลิตจริงสูงสุดภายใต้ฮาร์ดแวร์ที่แชร์อยู่** มากกว่าการวัดความเร็วต่อ 1 request แบบแยกเดี่ยว (Single-stream controlled latency) ซึ่งควรระบุหมายเหตุนี้กำกับในรายงานผลทุกครั้ง
