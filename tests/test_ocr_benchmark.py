@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import fields
 from pathlib import Path
@@ -855,6 +856,39 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertTrue((run_dir / "diff_images" / safe_slug / "annotated_pages").is_dir())
             self.assertTrue((run_dir / "diff_images" / safe_slug / "worst_10").is_dir())
 
+    def test_annotation_tags_leader_dots_and_hyphens_normalization(self) -> None:
+        gt_raw = (
+            "ข้อ [1] ชื่อหน่วยงาน........................ ตำแหน่ง - วันที่ 1 - 5 มกราคม 2569 "
+            "ลงชื่อ [SIGNED] [QRCODE] [STAMP: กรมการปกครอง]"
+        )
+        pred_raw = "ข้อ [1] ชื่อหน่วยงาน... ตำแหน่ง วันที่ 1–5 มกราคม 2569 ลงชื่อ"
+        pm, gt_n, pred_n, _ = evaluate_page("doc_clean_01", "forms", gt_raw, pred_raw, latency_ms=45.0)
+        self.assertEqual(gt_n, pred_n)
+        self.assertIn("[1]", gt_n)
+        self.assertNotIn("SIGNED", gt_n)
+        self.assertNotIn("QRCODE", gt_n)
+        self.assertNotIn("STAMP", gt_n)
+        self.assertAlmostEqual(pm.cer, 0.0, places=5)
+        self.assertAlmostEqual(pm.thai_wer, 0.0, places=5)
+        self.assertAlmostEqual(pm.word_f1, 1.0, places=5)
+
+        gt_tbl_flat = "รายการ ยอดเงิน 1. งบดำเนินการ 1,000 2. งบลงทุน"
+        pred_latex = r"""
+\begin{tabular}{|l|c|}
+\hline
+รายการ & ยอดเงิน \\
+\hline
+1. งบดำเนินการ & 1,000 \\
+2. งบลงทุน & - \\
+\hline
+\end{tabular}
+[SIGNED] ........
+"""
+        pm_tbl, _, pred_tbl_n, _ = evaluate_page("doc_clean_02", "tables", gt_tbl_flat, pred_latex, latency_ms=55.0)
+        self.assertEqual(pred_tbl_n, gt_tbl_flat)
+        self.assertAlmostEqual(pm_tbl.cer, 0.0, places=5)
+        self.assertAlmostEqual(pm_tbl.word_f1, 1.0, places=5)
+
     def test_ground_truth_ui_edit_updates_all_models_and_overlays(self) -> None:
         from dataclasses import asdict
         from ocr_benchmark._png import encode_rgb_png
@@ -865,30 +899,33 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             data_dir = tmp_path / "data"
             out_dir = tmp_path / "out"
             run_dir = out_dir / "run_gt_edit"
+            run_dir_2 = out_dir / "run_gt_edit_2"
             img_path = tmp_path / "page.png"
             img_path.write_bytes(encode_rgb_png(160, 100, bytearray(b"\xff\xff\xff" * (160 * 100))))
 
+            doc_id = "forms/doc_edit_01"
             old_gt = "ข้อความต้นฉบับที่ผิด"
             corrected_gt = "ข้อความราชการที่ถูกต้องครบถ้วน"
             m1 = OCRModelSpec(name="tesseract5-tha", display_name="Tesseract 5", engine_type="mock")
             m2 = OCRModelSpec(name="openthai-ocr-md-2.1", display_name="OpenThai MD 2.1", engine_type="mock")
 
-            for m_spec, pred_txt in ((m1, "ข้อความราชการที่อ่านเพี้ยน"), (m2, corrected_gt)):
-                mdir = run_dir / "models" / sanitize_slug(m_spec.name)
-                mdir.mkdir(parents=True, exist_ok=True)
-                pm, gn, pn, _ = evaluate_page("doc_edit_01", "forms", old_gt, pred_txt, latency_ms=80.0)
-                rec = {
-                    "sample_index": 0,
-                    "doc_id": "doc_edit_01",
-                    "config_name": "forms",
-                    "image_path": str(img_path),
-                    "ground_truth": old_gt,
-                    "prediction": pred_txt,
-                    "gt_norm": gn,
-                    "pred_norm": pn,
-                    "metrics": asdict(pm),
-                }
-                (mdir / "predictions.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+            for target_run in (run_dir, run_dir_2):
+                for m_spec, pred_txt in ((m1, "ข้อความราชการที่อ่านเพี้ยน"), (m2, corrected_gt)):
+                    mdir = target_run / "models" / sanitize_slug(m_spec.name)
+                    mdir.mkdir(parents=True, exist_ok=True)
+                    pm, gn, pn, _ = evaluate_page(doc_id, "forms", old_gt, pred_txt, latency_ms=80.0)
+                    rec = {
+                        "sample_index": 0,
+                        "doc_id": doc_id,
+                        "config_name": "forms",
+                        "image_path": str(img_path),
+                        "ground_truth": old_gt,
+                        "prediction": pred_txt,
+                        "gt_norm": gn,
+                        "pred_norm": pn,
+                        "metrics": asdict(pm),
+                    }
+                    (mdir / "predictions.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
 
             bench_cfg = OCRBenchmarkConfig(
                 sample_size=1,
@@ -908,10 +945,18 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             try:
                 base = f"http://127.0.0.1:{server.server_address[1]}"
 
+                # Query-param diff endpoint handles doc_id with slash
+                q_diff = json.loads(
+                    _urlopen_local(
+                        f"{base}/api/page-diff?doc_id={urllib.parse.quote(doc_id, safe='')}&run_id=run_gt_edit&model=openthai-ocr-md-2.1"
+                    ).read().decode("utf-8")
+                )
+                self.assertEqual(q_diff["doc_id"], doc_id)
+
                 # Empty GT must be rejected with HTTP 400
                 bad_req = urllib.request.Request(
-                    f"{base}/api/pages/doc_edit_01/ground-truth",
-                    data=json.dumps({"run_id": "run_gt_edit", "ground_truth": "   "}).encode("utf-8"),
+                    f"{base}/api/ground-truth",
+                    data=json.dumps({"doc_id": doc_id, "run_id": "run_gt_edit", "ground_truth": "   "}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
@@ -919,13 +964,15 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
                     _urlopen_local(bad_req)
                 self.assertEqual(ctx.exception.code, 400)
 
-                # Valid GT update re-scores both models and persists override
+                # Valid GT update via /api/ground-truth re-scores both models across both runs & persists override
                 ok_req = urllib.request.Request(
-                    f"{base}/api/pages/doc_edit_01/ground-truth",
+                    f"{base}/api/ground-truth",
                     data=json.dumps({
+                        "doc_id": doc_id,
                         "run_id": "run_gt_edit",
                         "model": "openthai-ocr-md-2.1",
                         "ground_truth": corrected_gt,
+                        "apply_all_runs": True,
                     }).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -933,19 +980,21 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
                 resp = json.loads(_urlopen_local(ok_req).read().decode("utf-8"))
                 self.assertTrue(resp["ok"])
                 self.assertEqual(set(resp["models_updated"]), {"tesseract5-tha", "openthai-ocr-md-2.1"})
+                self.assertEqual(set(resp["runs_updated"]), {"run_gt_edit", "run_gt_edit_2"})
                 self.assertTrue(resp["diff"]["gt_edited"])
                 self.assertEqual(resp["diff"]["ground_truth_original"], old_gt)
                 self.assertAlmostEqual(resp["diff"]["metrics"]["cer"], 0.0, places=5)
                 self.assertTrue(resp["diff"]["annotated_image_url"].startswith("/api/media/"))
 
-                lb = json.loads((run_dir / "leaderboard.json").read_text(encoding="utf-8"))
-                by_name = {item["model"]["name"]: item for item in lb["models"]}
-                self.assertAlmostEqual(by_name["openthai-ocr-md-2.1"]["metrics"]["micro_cer"], 0.0, places=5)
-                self.assertGreater(by_name["tesseract5-tha"]["metrics"]["micro_cer"], 0.0)
+                for target_run in (run_dir, run_dir_2):
+                    lb = json.loads((target_run / "leaderboard.json").read_text(encoding="utf-8"))
+                    by_name = {item["model"]["name"]: item for item in lb["models"]}
+                    self.assertAlmostEqual(by_name["openthai-ocr-md-2.1"]["metrics"]["micro_cer"], 0.0, places=5)
+                    self.assertGreater(by_name["tesseract5-tha"]["metrics"]["micro_cer"], 0.0)
 
                 overrides = load_gt_overrides(data_dir)
-                self.assertIn("doc_edit_01", overrides)
-                self.assertEqual(overrides["doc_edit_01"]["ground_truth"], corrected_gt)
+                self.assertIn(doc_id, overrides)
+                self.assertEqual(overrides[doc_id]["ground_truth"], corrected_gt)
 
                 # Confirm cached synthetic sample loader applies persistent override cleanly
                 samples, _ = prepare_benchmark_dataset(bench_cfg, synthetic_fallback=True, limit=1)

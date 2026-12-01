@@ -22,7 +22,13 @@ from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import char_edit_distance_and_opcodes
 from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.preflight import run_preflight_checks
-from ocr_benchmark.runner import generate_run_id, re_evaluate_run, run_ocr_suite, update_page_ground_truth
+from ocr_benchmark.runner import (
+    _resolve_portable_image_path,
+    generate_run_id,
+    re_evaluate_run,
+    run_ocr_suite,
+    update_page_ground_truth,
+)
 from ocr_benchmark.table_parser import flatten_document_for_eval
 from ocr_benchmark.visualizer import build_diff_spans, sanitize_slug
 
@@ -313,8 +319,8 @@ class BenchmarkUIController:
                 spans = build_diff_spans(gt_norm, pred_norm, opcodes)
 
                 annotated_path_str = rec.get("annotated_image_path", "")
-                if (not annotated_path_str or not Path(annotated_path_str).exists()) and rec.get("image_path"):
-                    src_img = Path(rec["image_path"])
+                src_img = _resolve_portable_image_path(str(rec.get("image_path", "")), self.bench_config) if rec.get("image_path") else None
+                if (not annotated_path_str or not Path(annotated_path_str).exists()) and src_img is not None:
                     if src_img.exists():
                         stem = f"{int(rec.get('sample_index', 0)):03d}__{sanitize_slug(rec.get('config_name', ''))}__{sanitize_slug(doc_id)}"
                         gen_path = run_dir / "diff_images" / safe_model / "annotated_pages" / f"{stem}.png"
@@ -345,7 +351,7 @@ class BenchmarkUIController:
                     "spans": spans,
                     "diff_image_url": self._to_media_url(rec.get("diff_image_path", "")) if rec.get("diff_image_path") else "",
                     "annotated_image_url": self._to_media_url(annotated_path_str) if annotated_path_str else "",
-                    "source_image_url": self._to_media_url(rec.get("image_path", "")) if rec.get("image_path") else "",
+                    "source_image_url": self._to_media_url(src_img) if src_img is not None else "",
                 }
         return None
 
@@ -459,6 +465,9 @@ class BenchmarkUIController:
 
     def update_ground_truth(self, doc_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         req = body or {}
+        resolved_doc_id = str(doc_id or req.get("doc_id") or "").strip()
+        if not resolved_doc_id:
+            raise ValueError("Missing doc_id")
         with self._lock:
             if self._is_running:
                 raise RuntimeError("Cannot edit ground truth while a benchmark run is active; pause or wait first.")
@@ -469,15 +478,16 @@ class BenchmarkUIController:
         new_gt_tbl = req.get("ground_truth_table")
         summary = update_page_ground_truth(
             bench_config=self.bench_config,
-            doc_id=doc_id,
+            doc_id=resolved_doc_id,
             new_ground_truth=new_gt,
             run_id=target_run_id,
             new_ground_truth_table=(str(new_gt_tbl) if new_gt_tbl is not None else None),
             configured_models=self.models,
             save_diffs=self.bench_config.save_diff_images,
+            apply_all_runs=bool(req.get("apply_all_runs", True)),
         )
         model_name = req.get("model")
-        updated_diff = self.get_page_diff(doc_id=doc_id, run_id=target_run_id, model_name=model_name)
+        updated_diff = self.get_page_diff(doc_id=resolved_doc_id, run_id=target_run_id, model_name=model_name)
         return {"ok": True, **summary, "diff": updated_diff}
 
     def get_preflight(self) -> dict[str, Any]:
@@ -557,7 +567,15 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
         _require_auth(request)
         return controller.get_pages(run_id=run_id, model_name=model, page_filter=filter)
 
-    @app.get("/api/pages/{doc_id}/diff")
+    @app.get("/api/page-diff")
+    def page_diff_query(request: Request, doc_id: str, run_id: str | None = None, model: str | None = None) -> dict[str, Any]:
+        _require_auth(request)
+        data = controller.get_page_diff(doc_id=doc_id, run_id=run_id, model_name=model)
+        if data is None:
+            raise HTTPException(status_code=404, detail="Page diff not found")
+        return data
+
+    @app.get("/api/pages/{doc_id:path}/diff")
     def page_diff(request: Request, doc_id: str, run_id: str | None = None, model: str | None = None) -> dict[str, Any]:
         _require_auth(request)
         data = controller.get_page_diff(doc_id=doc_id, run_id=run_id, model_name=model)
@@ -593,9 +611,7 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
         _require_auth(request)
         return controller.re_evaluate(payload)
 
-    @app.post("/api/pages/{doc_id}/ground-truth")
-    def update_page_gt(request: Request, doc_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-        _require_auth(request)
+    def _handle_gt_update(doc_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             return controller.update_ground_truth(doc_id=doc_id, body=payload)
         except ValueError as exc:
@@ -604,6 +620,28 @@ def create_fastapi_app(controller: BenchmarkUIController) -> Any:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
+
+    @app.post("/api/ground-truth")
+    async def update_gt_body(request: Request) -> dict[str, Any]:
+        _require_auth(request)
+        raw = await request.body()
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        return _handle_gt_update(str(payload.get("doc_id", "")), payload)
+
+    @app.post("/api/pages/{doc_id:path}/ground-truth")
+    async def update_page_gt(request: Request, doc_id: str) -> dict[str, Any]:
+        _require_auth(request)
+        raw = await request.body()
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        return _handle_gt_update(doc_id, payload)
 
     return app
 
@@ -678,6 +716,14 @@ def create_stdlib_http_server(
                 page_filter = (qs.get("filter") or ["all"])[0]
                 self._send_json(controller.get_pages(run_id=run_id, model_name=model, page_filter=page_filter))
                 return
+            if path == "/api/page-diff":
+                doc_id = urllib.parse.unquote((qs.get("doc_id") or [""])[0])
+                data = controller.get_page_diff(doc_id=doc_id, run_id=run_id, model_name=model)
+                if data is None:
+                    self._send_json({"detail": "Page diff not found"}, HTTPStatus.NOT_FOUND)
+                else:
+                    self._send_json(data)
+                return
             if path.startswith("/api/pages/") and path.endswith("/diff"):
                 doc_id = urllib.parse.unquote(path[len("/api/pages/") : -len("/diff")])
                 data = controller.get_page_diff(doc_id=doc_id, run_id=run_id, model_name=model)
@@ -726,6 +772,18 @@ def create_stdlib_http_server(
             if parsed.path == "/api/control/re-evaluate":
                 self._send_json(controller.re_evaluate(body))
                 return
+            if parsed.path == "/api/ground-truth":
+                try:
+                    self._send_json(controller.update_ground_truth(doc_id=str(body.get("doc_id", "")), body=body))
+                except ValueError as exc:
+                    self._send_json({"detail": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError as exc:
+                    self._send_json({"detail": str(exc)}, HTTPStatus.NOT_FOUND)
+                except RuntimeError as exc:
+                    self._send_json({"detail": str(exc)}, HTTPStatus.CONFLICT)
+                except Exception as exc:
+                    self._send_json({"detail": f"{type(exc).__name__}: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
             if parsed.path.startswith("/api/pages/") and parsed.path.endswith("/ground-truth"):
                 doc_id = urllib.parse.unquote(parsed.path[len("/api/pages/") : -len("/ground-truth")])
                 try:
@@ -736,6 +794,8 @@ def create_stdlib_http_server(
                     self._send_json({"detail": str(exc)}, HTTPStatus.NOT_FOUND)
                 except RuntimeError as exc:
                     self._send_json({"detail": str(exc)}, HTTPStatus.CONFLICT)
+                except Exception as exc:
+                    self._send_json({"detail": f"{type(exc).__name__}: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             self._send_json({"detail": "Not found"}, HTTPStatus.NOT_FOUND)
 

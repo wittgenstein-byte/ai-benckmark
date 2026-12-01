@@ -570,14 +570,15 @@ function renderPageDiffData(d) {
 
   document.getElementById('diffViewer').innerHTML = `
     <h3>${escapeHtml(d.model_name)} — ${escapeHtml(d.config_name)} / ${escapeHtml(d.doc_id)}${editedBadge}</h3>
+    <div id="gtSaveBanner" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#064e3b;border:1px solid #10b981;color:#d1fae5;font-size:0.88rem;"></div>
     <p style="color:var(--muted)">CER ${(m.cer*100).toFixed(2)}% | Char Acc ${(m.char_accuracy_pct ?? 0).toFixed(1)}% | Word F1 ${wf1}% | TrueDel:${td} Reloc:${reloc} Sub:${m.substitutions ?? 0} Ins:${m.insertions ?? 0} | ${tedsStr} | Latency ${(m.latency_ms ?? 0).toFixed(1)} ms</p>
     <div class="doc-overlay-grid">
       <div>
         ${(annUrl || srcUrl) ? `
           <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
             <strong style="font-size:0.9rem;">ภาพเอกสารจริง</strong>
-            ${annUrl ? `<button onclick="toggleOverlayImage('annotated')">แสดงกรอบสี (Annotated)</button>` : ''}
-            ${srcUrl ? `<button onclick="toggleOverlayImage('source')">ภาพต้นฉบับ (Original)</button>` : ''}
+            ${annUrl ? `<button type="button" onclick="toggleOverlayImage('annotated')">แสดงกรอบสี (Annotated)</button>` : ''}
+            ${srcUrl ? `<button type="button" onclick="toggleOverlayImage('source')">ภาพต้นฉบับ (Original)</button>` : ''}
           </div>
           <div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;">
             <span style="color:#22c55e;">■ ถูกต้อง</span> &nbsp;
@@ -591,18 +592,18 @@ function renderPageDiffData(d) {
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
           <h4 style="margin:8px 0;">Ground Truth (human_verified)${editedBadge} — แดง = ตกหล่นจริง | ฟ้า = สลับพิกัด</h4>
-          <button class="primary" onclick="openGtEditor()">✏️ แก้ไข Ground Truth</button>
+          <button type="button" class="primary" onclick="openGtEditor()">✏️ แก้ไข Ground Truth</button>
         </div>
         <div id="gtEditorPanel" class="gt-editor-panel" style="display:none;">
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
-            <button onclick="fillGtFrom('pred_norm')" title="นำข้อความแบนจากผล OCR มาเป็นตัวตั้งต้น">📋 ดึงข้อความแบนจาก OCR</button>
-            <button onclick="fillGtFrom('prediction')" title="นำข้อความดิบ/ตาราง LaTeX จากผล OCR มาเป็นตัวตั้งต้น">📋 ดึงผล OCR ดิบ (Raw/Table)</button>
+            <button type="button" onclick="fillGtFrom('pred_norm')" title="นำข้อความแบนจากผล OCR มาเป็นตัวตั้งต้น">📋 ดึงข้อความแบนจาก OCR</button>
+            <button type="button" onclick="fillGtFrom('prediction')" title="นำข้อความดิบ/ตาราง LaTeX จากผล OCR มาเป็นตัวตั้งต้น">📋 ดึงผล OCR ดิบ (Raw/Table)</button>
             ${restoreBtn}
           </div>
           <textarea id="gtEditTextarea" class="gt-textarea" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){saveGroundTruth();}"></textarea>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
-            <button class="good" id="saveGtBtn" onclick="saveGroundTruth()">💾 บันทึก &amp; คำนวณใหม่ทุกโมเดล (Ctrl+Enter)</button>
-            <button onclick="closeGtEditor()">ยกเลิก</button>
+            <button type="button" class="good" id="saveGtBtn" onclick="saveGroundTruth()">💾 บันทึก &amp; คำนวณใหม่ทุกโมเดล (Ctrl+Enter)</button>
+            <button type="button" onclick="closeGtEditor()">ยกเลิก</button>
             <span id="gtSaveMsg" style="font-size:0.84rem;color:var(--muted);"></span>
           </div>
         </div>
@@ -654,27 +655,38 @@ async function saveGroundTruth() {
     const tok = getUiToken();
     const headers = {'Content-Type': 'application/json'};
     if (tok) headers['X-UI-Token'] = tok;
-    const url = `/api/pages/${encodeURIComponent(currentDiffPayload.doc_id)}/ground-truth`;
-    const res = await fetch(url, {
+    const res = await fetch('/api/ground-truth', {
       method: 'POST',
       headers,
       body: JSON.stringify({
+        doc_id: currentDiffPayload.doc_id,
         run_id: currentRunId,
         model: currentDiffPayload.model_name,
-        ground_truth: newGt
+        ground_truth: newGt,
+        apply_all_runs: true
       })
     });
-    const payload = await res.json();
+    const rawText = await res.text();
+    let payload = {};
+    try { payload = rawText ? JSON.parse(rawText) : {}; } catch (_) { payload = {detail: rawText}; }
+    if (res.status === 401) {
+      throw new Error('ยังไม่ได้ใส่ UI Token หรือ Token ไม่ถูกต้อง (กดปุ่ม UI Token ด้านบน)');
+    }
+    if (res.status === 404 && (!payload.detail || payload.detail === 'Not Found')) {
+      throw new Error('เซิร์ฟเวอร์ Web UI ยังรันโค้ดเวอร์ชันเก่า (HTTP 404) — กรุณารัน docker restart ocr-benchmark-ui บนเครื่องเซิร์ฟเวอร์');
+    }
     if (!res.ok) {
       throw new Error(payload.detail || `HTTP ${res.status}`);
     }
     if (payload.diff) {
       renderPageDiffData(payload.diff);
     }
-    const afterMsg = document.getElementById('gtSaveMsg');
-    if (afterMsg) {
-      afterMsg.style.color = 'var(--green)';
-      afterMsg.textContent = `บันทึกแล้ว (${(payload.models_updated || []).length} โมเดล)`;
+    const banner = document.getElementById('gtSaveBanner');
+    if (banner) {
+      const mCount = (payload.models_updated || []).length;
+      const rCount = (payload.runs_updated || [payload.run_id]).length;
+      banner.textContent = `✅ บันทึก Ground Truth สำเร็จ! คำนวณคะแนนใหม่แล้ว ${mCount} โมเดล (${rCount} Run)`;
+      banner.style.display = 'block';
     }
     await loadPages();
     await loadLeaderboard();
@@ -689,8 +701,8 @@ async function loadPageDiff(docId, model) {
   document.querySelectorAll('#pageList .page-item').forEach(el => {
     el.classList.toggle('selected', el.textContent.includes(docId));
   });
-  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
-  const d = await fetchJson(`/api/pages/${encodeURIComponent(docId)}/diff` + q);
+  const q = `?doc_id=${encodeURIComponent(docId)}&run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
+  const d = await fetchJson('/api/page-diff' + q);
   renderPageDiffData(d);
 }
 

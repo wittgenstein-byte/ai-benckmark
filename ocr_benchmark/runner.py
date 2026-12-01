@@ -20,6 +20,7 @@ from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.dataset import (
     OCRSample,
     extract_ground_truth_table,
+    load_gt_overrides,
     prepare_benchmark_dataset,
     save_gt_override,
 )
@@ -439,6 +440,20 @@ async def run_ocr_suite(
     }
 
 
+def _resolve_portable_image_path(raw_path: str, bench_config: OCRBenchmarkConfig) -> Path:
+    """Resolve image path across Docker (`/workspace/...`) and host (`./...`) environments."""
+    p = Path(raw_path)
+    if not raw_path or p.exists():
+        return p
+    norm = raw_path.replace("\\", "/")
+    if "ocr_benchmark_data/" in norm:
+        suffix = norm.split("ocr_benchmark_data/", 1)[1]
+        cand = Path(bench_config.data_dir) / suffix
+        if cand.exists():
+            return cand
+    return p
+
+
 def _resolve_latest_run_dir(output_dir: Path, run_id: str | None) -> Path:
     if run_id:
         candidate = output_dir / Path(run_id).name
@@ -464,14 +479,30 @@ def re_evaluate_run(
     run_dir = _resolve_latest_run_dir(output_root, run_id)
     active_run_id = run_dir.name
 
+    gt_overrides = load_gt_overrides(bench_config.data_dir)
+
     manifest_path = run_dir / "sample_manifest_100.json"
     manifest: dict[str, Any] = {}
     gt_table_by_doc: dict[str, str] = {}
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_changed = False
         for s in manifest.get("samples", []):
+            d_id = str(s.get("doc_id", ""))
+            if d_id and d_id in gt_overrides:
+                ov = gt_overrides[d_id]
+                if isinstance(ov.get("ground_truth"), str) and ov["ground_truth"].strip():
+                    meta = dict(s.get("metadata") or {})
+                    meta.setdefault("ground_truth_original", str(s.get("ground_truth", "")))
+                    meta["gt_edited"] = True
+                    s["metadata"] = meta
+                    s["ground_truth"] = ov["ground_truth"]
+                    s["ground_truth_table"] = str(ov.get("ground_truth_table") or "")
+                    manifest_changed = True
             if s.get("doc_id") and s.get("ground_truth_table"):
                 gt_table_by_doc[str(s["doc_id"])] = str(s["ground_truth_table"])
+        if manifest_changed:
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     lb_path = run_dir / "leaderboard.json"
     existing_by_name: dict[str, dict[str, Any]] = {}
@@ -550,9 +581,17 @@ def re_evaluate_run(
         opcodes_by_doc: dict[str, list[Any]] = {}
         for idx, rec in enumerate(ordered_records, 1):
             old_pm = PageEvalMetrics.from_dict(rec.get("metrics", {}))
+            d_id = str(rec.get("doc_id", ""))
+            if d_id in gt_overrides:
+                ov = gt_overrides[d_id]
+                if isinstance(ov.get("ground_truth"), str) and ov["ground_truth"].strip():
+                    rec.setdefault("ground_truth_original", str(rec.get("ground_truth", "")))
+                    rec["gt_edited"] = True
+                    rec["ground_truth"] = ov["ground_truth"]
+                    rec["ground_truth_table"] = str(ov.get("ground_truth_table") or "")
             gt_raw = str(rec.get("ground_truth", ""))
             pred_raw = str(rec.get("prediction", ""))
-            gt_tbl = str(rec.get("ground_truth_table") or gt_table_by_doc.get(str(rec.get("doc_id", "")), ""))
+            gt_tbl = str(rec.get("ground_truth_table") or gt_table_by_doc.get(d_id, ""))
             pm, gt_norm, pred_norm, opcodes = evaluate_page(
                 doc_id=str(rec.get("doc_id", "")),
                 config_name=str(rec.get("config_name", "")),
@@ -602,7 +641,7 @@ def re_evaluate_run(
                     run_dir=run_dir,
                     model_name=spec.name,
                     sample_index=int(rec.get("sample_index", idx - 1)),
-                    source_image_path=Path(str(rec.get("image_path", ""))),
+                    source_image_path=_resolve_portable_image_path(str(rec.get("image_path", "")), bench_config),
                     page_metrics=pm,
                     gt_raw=str(rec.get("ground_truth", "")),
                     pred_raw=str(rec.get("prediction", "")),
@@ -725,29 +764,17 @@ def _patch_manifest_gt(manifest_path: Path, doc_id: str, new_gt: str, new_gt_tbl
     return manifest, orig_gt
 
 
-def update_page_ground_truth(
+def _update_gt_in_single_run_dir(
+    run_dir: Path,
     bench_config: OCRBenchmarkConfig,
     doc_id: str,
     new_ground_truth: str,
-    run_id: str | None = None,
-    new_ground_truth_table: str | None = None,
-    configured_models: dict[str, OCRModelSpec] | None = None,
-    save_diffs: bool = True,
-) -> dict[str, Any]:
-    """Update Ground Truth for one `doc_id`, persist override, and re-score all models in the run."""
-    if not new_ground_truth or not new_ground_truth.strip():
-        raise ValueError("Ground truth text must not be empty.")
-
-    output_root = Path(bench_config.output_dir)
-    run_dir = _resolve_latest_run_dir(output_root, run_id)
+    gt_tbl: str,
+    configured_models: dict[str, OCRModelSpec] | None,
+    save_diffs: bool,
+) -> tuple[list[str], str | None]:
+    """Update one `doc_id` across all models in a single `run_dir`, regenerating diffs & reports."""
     active_run_id = run_dir.name
-
-    gt_tbl = (
-        new_ground_truth_table.strip()
-        if new_ground_truth_table is not None
-        else extract_ground_truth_table({}, new_ground_truth)
-    )
-
     manifest_path = run_dir / "sample_manifest_100.json"
     manifest: dict[str, Any] = {}
     original_gt: str | None = None
@@ -755,16 +782,6 @@ def update_page_ground_truth(
         manifest, m_orig = _patch_manifest_gt(manifest_path, doc_id, new_ground_truth, gt_tbl)
         if m_orig is not None:
             original_gt = m_orig
-
-    data_root = Path(bench_config.data_dir)
-    if data_root.exists():
-        for cached_manifest in data_root.glob("dataset_*/sample_manifest_100.json"):
-            try:
-                _, c_orig = _patch_manifest_gt(cached_manifest, doc_id, new_ground_truth, gt_tbl)
-                if original_gt is None and c_orig is not None:
-                    original_gt = c_orig
-            except Exception:
-                continue
 
     lb_path = run_dir / "leaderboard.json"
     existing_by_name: dict[str, dict[str, Any]] = {}
@@ -873,11 +890,12 @@ def update_page_ground_truth(
             all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
             worst_dir = run_dir / "diff_images" / safe_model / "worst_10"
             if save_diffs:
+                src_img = _resolve_portable_image_path(str(target_rec.get("image_path", "")), bench_config)
                 art = render_page_diff_artifacts(
                     run_dir=run_dir,
                     model_name=spec.name,
                     sample_index=int(target_rec.get("sample_index", 0)),
-                    source_image_path=Path(str(target_rec.get("image_path", ""))),
+                    source_image_path=src_img,
                     page_metrics=pm,
                     gt_raw=new_ground_truth,
                     pred_raw=str(target_rec.get("prediction", "")),
@@ -939,18 +957,7 @@ def update_page_ground_truth(
             )
             updated_models.append(spec.name)
 
-    if not updated_models and original_gt is None:
-        raise FileNotFoundError(f"doc_id '{doc_id}' not found in run '{active_run_id}'")
-
-    save_gt_override(
-        bench_config.data_dir,
-        doc_id=doc_id,
-        ground_truth=new_ground_truth,
-        ground_truth_table=gt_tbl,
-        original_gt=original_gt,
-    )
-
-    if existing_by_name:
+    if updated_models and existing_by_name:
         if not manifest:
             sample_count = max((int(m["metrics"]["evaluated_pages"]) for m in existing_by_name.values()), default=0)
             manifest = {
@@ -966,9 +973,87 @@ def update_page_ground_truth(
             model_results=list(existing_by_name.values()),
         )
 
+    return updated_models, original_gt
+
+
+def update_page_ground_truth(
+    bench_config: OCRBenchmarkConfig,
+    doc_id: str,
+    new_ground_truth: str,
+    run_id: str | None = None,
+    new_ground_truth_table: str | None = None,
+    configured_models: dict[str, OCRModelSpec] | None = None,
+    save_diffs: bool = True,
+    apply_all_runs: bool = True,
+) -> dict[str, Any]:
+    """Update Ground Truth for one `doc_id`, persist override, and re-score all models (and sibling runs)."""
+    if not new_ground_truth or not new_ground_truth.strip():
+        raise ValueError("Ground truth text must not be empty.")
+
+    output_root = Path(bench_config.output_dir)
+    run_dir = _resolve_latest_run_dir(output_root, run_id)
+    active_run_id = run_dir.name
+
+    gt_tbl = (
+        new_ground_truth_table.strip()
+        if new_ground_truth_table is not None
+        else extract_ground_truth_table({}, new_ground_truth)
+    )
+
+    updated_models, original_gt = _update_gt_in_single_run_dir(
+        run_dir=run_dir,
+        bench_config=bench_config,
+        doc_id=doc_id,
+        new_ground_truth=new_ground_truth,
+        gt_tbl=gt_tbl,
+        configured_models=configured_models,
+        save_diffs=save_diffs,
+    )
+    if not updated_models and original_gt is None:
+        raise FileNotFoundError(f"doc_id '{doc_id}' not found in run '{active_run_id}'")
+
+    updated_runs: list[str] = [active_run_id] if updated_models else []
+    if apply_all_runs and output_root.exists():
+        for sibling in sorted(output_root.iterdir(), key=lambda p: p.name, reverse=True):
+            if not sibling.is_dir() or sibling.resolve() == run_dir.resolve():
+                continue
+            try:
+                sib_models, sib_orig = _update_gt_in_single_run_dir(
+                    run_dir=sibling,
+                    bench_config=bench_config,
+                    doc_id=doc_id,
+                    new_ground_truth=new_ground_truth,
+                    gt_tbl=gt_tbl,
+                    configured_models=configured_models,
+                    save_diffs=save_diffs,
+                )
+                if sib_models or sib_orig is not None:
+                    updated_runs.append(sibling.name)
+            except Exception:
+                continue
+
+    data_root = Path(bench_config.data_dir)
+    if data_root.exists():
+        for cached_manifest in data_root.glob("dataset_*/sample_manifest_100.json"):
+            try:
+                _, c_orig = _patch_manifest_gt(cached_manifest, doc_id, new_ground_truth, gt_tbl)
+                if original_gt is None and c_orig is not None:
+                    original_gt = c_orig
+            except Exception:
+                continue
+
+    save_gt_override(
+        bench_config.data_dir,
+        doc_id=doc_id,
+        ground_truth=new_ground_truth,
+        ground_truth_table=gt_tbl,
+        original_gt=original_gt,
+    )
+
     return {
         "run_id": active_run_id,
         "doc_id": doc_id,
         "models_updated": updated_models,
+        "runs_updated": updated_runs,
         "has_gt_table": bool(gt_tbl),
     }
