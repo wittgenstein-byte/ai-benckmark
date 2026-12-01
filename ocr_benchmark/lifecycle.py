@@ -410,17 +410,17 @@ class DockerModelOrchestrator:
             except Exception:
                 pass
             if self.is_container_running() is False:
-                logs = self.get_container_logs(80)
+                logs = self.get_container_logs(250)
                 self.stop_container()
                 raise RuntimeError(
-                    f"vLLM container for '{spec.name}' exited early during startup:\n{logs[-1500:]}"
+                    f"vLLM container for '{spec.name}' exited early during startup:\n{logs[-6000:]}"
                 )
             time.sleep(2.0)
 
-        logs = self.get_container_logs(80)
+        logs = self.get_container_logs(250)
         self.stop_container()
         raise TimeoutError(
-            f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s\n{logs[-1500:]}"
+            f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s\n{logs[-6000:]}"
         )
 
 
