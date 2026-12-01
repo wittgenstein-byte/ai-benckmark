@@ -412,6 +412,9 @@ async function refreshStatus() {
     `;
     grid.appendChild(card);
   }
+  if (!hadOpts && diffSel.options.length > 0 && document.getElementById('tab-diff').classList.contains('active')) {
+    loadPages();
+  }
 }
 
 async function loadLeaderboard() {
@@ -502,21 +505,33 @@ async function loadCommits() {
 async function loadPages() {
   const model = document.getElementById('diffModelSelect').value;
   const filter = document.getElementById('diffFilterSelect').value;
-  if (!model) return;
-  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}&filter=${encodeURIComponent(filter)}`;
-  const data = await fetchJson('/api/pages' + q);
   const list = document.getElementById('pageList');
-  list.innerHTML = '';
-  for (const p of (data.pages || [])) {
-    const el = document.createElement('div');
-    el.className = 'page-item' + (p.doc_id === currentDocId ? ' selected' : '');
-    const td = p.true_deletions ?? p.deletions;
-    const wf1 = ((p.word_f1 ?? 1) * 100).toFixed(1);
-    const editedTag = p.gt_edited ? ' <span class="badge-edited">GT แก้ไขแล้ว</span>' : '';
-    el.innerHTML = `<strong>#${p.sample_index} ${escapeHtml(p.doc_id)}</strong>${editedTag}<br>
-      <small style="color:var(--muted)">${escapeHtml(p.config_name)} | CER ${(p.cer*100).toFixed(2)}% | WordF1 ${wf1}% | TrueDel:${td} Reloc:${p.relocated_chars ?? 0} Sub:${p.substitutions}</small>`;
-    el.onclick = () => loadPageDiff(p.doc_id, model);
-    list.appendChild(el);
+  if (!model) {
+    list.innerHTML = '<div class="page-item" style="color:var(--muted)">กำลังโหลดรายชื่อโมเดล...</div>';
+    return;
+  }
+  const q = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}&filter=${encodeURIComponent(filter)}`;
+  try {
+    const data = await fetchJson('/api/pages' + q);
+    list.innerHTML = '';
+    const pages = data.pages || [];
+    if (!pages.length) {
+      list.innerHTML = '<div class="page-item" style="color:var(--muted)">ยังไม่มีผลลัพธ์ของโมเดลนี้ใน Run ที่เลือก</div>';
+      return;
+    }
+    for (const p of pages) {
+      const el = document.createElement('div');
+      el.className = 'page-item' + (p.doc_id === currentDocId ? ' selected' : '');
+      const td = p.true_deletions ?? p.deletions;
+      const wf1 = ((p.word_f1 ?? 1) * 100).toFixed(1);
+      const editedTag = p.gt_edited ? ' <span class="badge-edited">GT แก้ไขแล้ว</span>' : '';
+      el.innerHTML = `<strong>#${p.sample_index} ${escapeHtml(p.doc_id)}</strong>${editedTag}<br>
+        <small style="color:var(--muted)">${escapeHtml(p.config_name)} | CER ${(p.cer*100).toFixed(2)}% | WordF1 ${wf1}% | TrueDel:${td} Reloc:${p.relocated_chars ?? 0} Sub:${p.substitutions}</small>`;
+      el.onclick = () => loadPageDiff(p.doc_id, model);
+      list.appendChild(el);
+    }
+  } catch (err) {
+    list.innerHTML = `<div class="page-item" style="color:var(--red)">โหลดรายการหน้าไม่สำเร็จ: ${escapeHtml(err.message || String(err))}</div>`;
   }
 }
 
@@ -701,9 +716,31 @@ async function loadPageDiff(docId, model) {
   document.querySelectorAll('#pageList .page-item').forEach(el => {
     el.classList.toggle('selected', el.textContent.includes(docId));
   });
-  const q = `?doc_id=${encodeURIComponent(docId)}&run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
-  const d = await fetchJson('/api/page-diff' + q);
-  renderPageDiffData(d);
+  const viewer = document.getElementById('diffViewer');
+  viewer.innerHTML = `<p style="color:var(--muted)">กำลังโหลดข้อมูล Diff สำหรับ <strong>${escapeHtml(docId)}</strong>...</p>`;
+  try {
+    const tok = getUiToken();
+    const headers = tok ? {'X-UI-Token': tok} : {};
+    const q = `?doc_id=${encodeURIComponent(docId)}&run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
+    let res = await fetch('/api/page-diff' + q, {headers});
+    if (res.status === 404) {
+      const legacyQ = `?run_id=${encodeURIComponent(currentRunId || '')}&model=${encodeURIComponent(model)}`;
+      res = await fetch(`/api/pages/${encodeURIComponent(docId)}/diff` + legacyQ, {headers});
+    }
+    if (res.status === 401) {
+      document.getElementById('runStateText').textContent = 'Auth Required: กดปุ่ม UI Token';
+      throw new Error('Unauthorized (OCR_UI_TOKEN required)');
+    }
+    const rawText = await res.text();
+    let d = {};
+    try { d = rawText ? JSON.parse(rawText) : {}; } catch (_) { d = {detail: rawText}; }
+    if (!res.ok) {
+      throw new Error(d.detail || `HTTP ${res.status}`);
+    }
+    renderPageDiffData(d);
+  } catch (err) {
+    viewer.innerHTML = `<p style="color:var(--red)">โหลด Visual Diff ไม่สำเร็จ: ${escapeHtml(err.message || String(err))}</p>`;
+  }
 }
 
 function escapeHtml(str) {
