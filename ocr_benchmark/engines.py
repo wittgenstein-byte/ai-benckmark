@@ -12,6 +12,7 @@ import random
 import re
 import statistics
 import subprocess
+import threading
 import time
 import urllib.request
 from abc import ABC, abstractmethod
@@ -651,38 +652,46 @@ class AksonOCREngine(OCREngineAdapter):
 class DoclingEasyOCREngine(OCREngineAdapter):
     """Adapter for Docling DocumentConverter with EasyOCR (`th`, `en`)."""
 
+    # Docling + EasyOCR/torch._inductor mega-cache registration and GPU pipeline
+    # calls are not thread-safe when invoked concurrently from worker threads.
+    _DOCLING_LOCK = threading.RLock()
+
     def __init__(self, spec: OCRModelSpec) -> None:
         self._spec = spec
         self._converter: Any = None
+        self._lock = threading.RLock()
 
     def _ensure_converter(self) -> Any:
         if self._converter is not None:
             return self._converter
-        from docling.datamodel.base_models import InputFormat  # type: ignore
-        from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions  # type: ignore
-        from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption  # type: ignore
+        with DoclingEasyOCREngine._DOCLING_LOCK:
+            if self._converter is not None:
+                return self._converter
+            from docling.datamodel.base_models import InputFormat  # type: ignore
+            from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions  # type: ignore
+            from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption  # type: ignore
 
-        langs = list(self._spec.engine_options.get("lang", ["th", "en"]))
-        cuda_ok = False
-        try:
-            import torch  # type: ignore
-
-            cuda_ok = bool(torch.cuda.is_available())
-        except Exception:
+            langs = list(self._spec.engine_options.get("lang", ["th", "en"]))
             cuda_ok = False
-        use_gpu = bool(self._spec.engine_options.get("use_gpu", True)) and cuda_ok
-        ocr_opts = EasyOcrOptions(lang=langs, use_gpu=use_gpu)
-        pipe_opts = PdfPipelineOptions()
-        pipe_opts.do_ocr = True
-        pipe_opts.ocr_options = ocr_opts
+            try:
+                import torch  # type: ignore
 
-        self._converter = DocumentConverter(
-            format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pipe_opts),
-                InputFormat.IMAGE: ImageFormatOption(pipeline_options=pipe_opts),
-            }
-        )
-        return self._converter
+                cuda_ok = bool(torch.cuda.is_available())
+            except Exception:
+                cuda_ok = False
+            use_gpu = bool(self._spec.engine_options.get("use_gpu", True)) and cuda_ok
+            ocr_opts = EasyOcrOptions(lang=langs, use_gpu=use_gpu)
+            pipe_opts = PdfPipelineOptions()
+            pipe_opts.do_ocr = True
+            pipe_opts.ocr_options = ocr_opts
+
+            self._converter = DocumentConverter(
+                format_options={
+                    InputFormat.PDF: PdfFormatOption(pipeline_options=pipe_opts),
+                    InputFormat.IMAGE: ImageFormatOption(pipeline_options=pipe_opts),
+                }
+            )
+            return self._converter
 
     async def predict_page(
         self,
@@ -694,49 +703,50 @@ class DoclingEasyOCREngine(OCREngineAdapter):
         start_t = time.perf_counter()
 
         def _run() -> tuple[str, list[dict[str, Any]]]:
-            converter = self._ensure_converter()
-            res = converter.convert(str(image_path))
-            md = res.document.export_to_markdown()
-            boxes: list[dict[str, Any]] = []
-            try:
-                pages = getattr(res.document, "pages", {}) or {}
-                iterate_fn = getattr(res.document, "iterate_items", None)
-                if callable(iterate_fn):
-                    for item, _level in iterate_fn():
-                        txt = str(getattr(item, "text", "") or "").strip()
-                        provs = getattr(item, "prov", None) or []
-                        if not txt or not provs:
-                            continue
-                        prov = provs[0]
-                        bbox_obj = getattr(prov, "bbox", None)
-                        if bbox_obj is None:
-                            continue
-                        x1 = float(getattr(bbox_obj, "l", 0.0))
-                        x2 = float(getattr(bbox_obj, "r", 0.0))
-                        t_val = float(getattr(bbox_obj, "t", 0.0))
-                        b_val = float(getattr(bbox_obj, "b", 0.0))
-                        origin = str(getattr(bbox_obj, "coord_origin", "")).upper()
-                        page_no = getattr(prov, "page_no", 1)
-                        page_obj = pages.get(page_no) if isinstance(pages, dict) else None
-                        page_h = float(getattr(getattr(page_obj, "size", None), "height", 0.0) or 0.0)
-                        if "BOTTOMLEFT" in origin and page_h > 0:
-                            y1 = page_h - max(t_val, b_val)
-                            y2 = page_h - min(t_val, b_val)
-                        else:
-                            y1, y2 = min(t_val, b_val), max(t_val, b_val)
-                        boxes.append(
-                            {
-                                "text": txt,
-                                "bbox": [min(x1, x2), y1, max(x1, x2), y2],
-                                "polygon": _bbox_to_polygon(min(x1, x2), y1, max(x1, x2), y2),
-                                "coord_mode": "pixel",
-                                "score": None,
-                                "category": str(getattr(item, "label", "")),
-                            }
-                        )
-            except Exception:
-                pass
-            return md, boxes
+            with DoclingEasyOCREngine._DOCLING_LOCK, self._lock:
+                converter = self._ensure_converter()
+                res = converter.convert(str(image_path))
+                md = res.document.export_to_markdown()
+                boxes: list[dict[str, Any]] = []
+                try:
+                    pages = getattr(res.document, "pages", {}) or {}
+                    iterate_fn = getattr(res.document, "iterate_items", None)
+                    if callable(iterate_fn):
+                        for item, _level in iterate_fn():
+                            txt = str(getattr(item, "text", "") or "").strip()
+                            provs = getattr(item, "prov", None) or []
+                            if not txt or not provs:
+                                continue
+                            prov = provs[0]
+                            bbox_obj = getattr(prov, "bbox", None)
+                            if bbox_obj is None:
+                                continue
+                            x1 = float(getattr(bbox_obj, "l", 0.0))
+                            x2 = float(getattr(bbox_obj, "r", 0.0))
+                            t_val = float(getattr(bbox_obj, "t", 0.0))
+                            b_val = float(getattr(bbox_obj, "b", 0.0))
+                            origin = str(getattr(bbox_obj, "coord_origin", "")).upper()
+                            page_no = getattr(prov, "page_no", 1)
+                            page_obj = pages.get(page_no) if isinstance(pages, dict) else None
+                            page_h = float(getattr(getattr(page_obj, "size", None), "height", 0.0) or 0.0)
+                            if "BOTTOMLEFT" in origin and page_h > 0:
+                                y1 = page_h - max(t_val, b_val)
+                                y2 = page_h - min(t_val, b_val)
+                            else:
+                                y1, y2 = min(t_val, b_val), max(t_val, b_val)
+                            boxes.append(
+                                {
+                                    "text": txt,
+                                    "bbox": [min(x1, x2), y1, max(x1, x2), y2],
+                                    "polygon": _bbox_to_polygon(min(x1, x2), y1, max(x1, x2), y2),
+                                    "coord_mode": "pixel",
+                                    "score": None,
+                                    "category": str(getattr(item, "label", "")),
+                                }
+                            )
+                except Exception:
+                    pass
+                return md, boxes
 
         try:
             text, boxes = await asyncio.to_thread(_run)
@@ -761,48 +771,52 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
     def __init__(self, spec: OCRModelSpec) -> None:
         self._spec = spec
         self._ocr: Any = None
+        self._init_lock = threading.Lock()
 
     def _ensure_ocr(self) -> Any:
         if self._ocr is not None:
             return self._ocr
-        from paddleocr import PaddleOCR  # type: ignore
+        with self._init_lock:
+            if self._ocr is not None:
+                return self._ocr
+            from paddleocr import PaddleOCR  # type: ignore
 
-        opts = self._spec.engine_options
-        det_model = str(opts.get("det_model", "PP-OCRv5_server_det"))
-        rec_model = str(opts.get("rec_model", "th_PP-OCRv5_mobile_rec"))
-        use_gpu = bool(opts.get("use_gpu", False))
-        cpu_threads = int(opts.get("cpu_threads", 4))
-        prefer_engine = str(opts.get("engine", "auto")).lower()
-        has_paddle = importlib.util.find_spec("paddle") is not None
+            opts = self._spec.engine_options
+            det_model = str(opts.get("det_model", "PP-OCRv5_server_det"))
+            rec_model = str(opts.get("rec_model", "th_PP-OCRv5_mobile_rec"))
+            use_gpu = bool(opts.get("use_gpu", False))
+            cpu_threads = int(opts.get("cpu_threads", 4))
+            prefer_engine = str(opts.get("engine", "auto")).lower()
+            has_paddle = importlib.util.find_spec("paddle") is not None
 
-        kwargs: dict[str, Any] = {
-            "text_detection_model_name": det_model,
-            "text_recognition_model_name": rec_model,
-            "use_doc_orientation_classify": False,
-            "use_doc_unwarping": False,
-            "use_textline_orientation": False,
-        }
-        if prefer_engine == "onnxruntime" or (prefer_engine == "auto" and not has_paddle):
-            kwargs.update(
-                device="cpu",
-                engine="onnxruntime",
-                engine_config={
-                    "onnxruntime": {
-                        "device_type": "cpu",
-                        "providers": ["CPUExecutionProvider"],
-                        "intra_op_num_threads": cpu_threads,
-                        "inter_op_num_threads": 1,
-                        "execution_mode": "sequential",
-                        "graph_optimization_level": 99,
-                    }
-                },
-            )
-        else:
-            kwargs["device"] = "gpu" if use_gpu else "cpu"
-            if not use_gpu:
-                kwargs["cpu_threads"] = cpu_threads
-        self._ocr = PaddleOCR(**kwargs)
-        return self._ocr
+            kwargs: dict[str, Any] = {
+                "text_detection_model_name": det_model,
+                "text_recognition_model_name": rec_model,
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+            }
+            if prefer_engine == "onnxruntime" or (prefer_engine == "auto" and not has_paddle):
+                kwargs.update(
+                    device="cpu",
+                    engine="onnxruntime",
+                    engine_config={
+                        "onnxruntime": {
+                            "device_type": "cpu",
+                            "providers": ["CPUExecutionProvider"],
+                            "intra_op_num_threads": cpu_threads,
+                            "inter_op_num_threads": 1,
+                            "execution_mode": "sequential",
+                            "graph_optimization_level": 99,
+                        }
+                    },
+                )
+            else:
+                kwargs["device"] = "gpu" if use_gpu else "cpu"
+                if not use_gpu:
+                    kwargs["cpu_threads"] = cpu_threads
+            self._ocr = PaddleOCR(**kwargs)
+            return self._ocr
 
     async def predict_page(
         self,

@@ -57,6 +57,8 @@ async def run_single_model(
 
     cp_mgr = CheckpointManager(run_dir, spec)
     existing_by_doc = cp_mgr.load_completed_records()
+    if not existing_by_doc and cp_mgr.predictions_path.exists():
+        cp_mgr.predictions_path.unlink()
     total_pages = len(samples)
 
     # 1. Pull weights into ephemeral cache

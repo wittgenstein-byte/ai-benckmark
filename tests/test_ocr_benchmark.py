@@ -24,7 +24,11 @@ from ocr_benchmark.dataset import (
     prepare_benchmark_dataset,
     stratified_sample_records,
 )
-from ocr_benchmark.engines import join_reading_order_lines, sort_ocr_boxes_reading_order
+from ocr_benchmark.engines import (
+    DoclingEasyOCREngine,
+    join_reading_order_lines,
+    sort_ocr_boxes_reading_order,
+)
 from ocr_benchmark.metrics import (
     ModelAggregateMetrics,
     aggregate_model_metrics,
@@ -1002,6 +1006,107 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_docling_engine_serializes_concurrent_calls_and_config_concurrency_1(self) -> None:
+        import time
+        import types
+
+        root = Path(__file__).resolve().parent.parent
+        for cfg_name in ("ocr_models.yaml", "ocr_models.json"):
+            _, models = load_ocr_config(root / "configs" / cfg_name)
+            docling_spec = models["docling-easyocr"]
+            self.assertEqual(docling_spec.concurrency, 1, msg=f"{cfg_name} must set concurrency=1")
+
+        yaml_text = (root / "configs" / "ocr_models.yaml").read_text(encoding="utf-8")
+        docling_yaml_block = yaml_text.split('name: "docling-easyocr"', 1)[1].split("- name:", 1)[0]
+        self.assertIn("concurrency: 1", docling_yaml_block)
+
+        spec = OCRModelSpec(
+            name="docling-easyocr",
+            display_name="Docling + EasyOCR",
+            engine_type="docling_easyocr",
+            concurrency=1,
+            engine_options={"lang": ["th", "en"], "use_gpu": False},
+        )
+        engine = DoclingEasyOCREngine(spec)
+
+        state_lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        init_count = 0
+
+        class _FakeDoc:
+            pages: dict[int, object] = {}
+
+            def export_to_markdown(self) -> str:
+                return "เอกสารทดสอบ"
+
+            def iterate_items(self) -> list[tuple[object, int]]:
+                return []
+
+        class _FakeResult:
+            document = _FakeDoc()
+
+        class _FakeDocumentConverter:
+            def __init__(self, **_kwargs: object) -> None:
+                nonlocal init_count, in_flight, max_in_flight
+                with state_lock:
+                    init_count += 1
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                    if in_flight > 1:
+                        raise AssertionError(
+                            "Artifact of type=precompile already registered in mega-cache artifact factory"
+                        )
+                time.sleep(0.02)
+                with state_lock:
+                    in_flight -= 1
+
+            def convert(self, _path: str) -> _FakeResult:
+                nonlocal in_flight, max_in_flight
+                with state_lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                    if in_flight > 1:
+                        raise AssertionError(
+                            "Artifact of type=precompile already registered in mega-cache artifact factory"
+                        )
+                time.sleep(0.03)
+                with state_lock:
+                    in_flight -= 1
+                return _FakeResult()
+
+        base_models_mod = types.ModuleType("docling.datamodel.base_models")
+        base_models_mod.InputFormat = types.SimpleNamespace(PDF="pdf", IMAGE="image")  # type: ignore[attr-defined]
+        pipe_opts_mod = types.ModuleType("docling.datamodel.pipeline_options")
+        pipe_opts_mod.EasyOcrOptions = lambda **kw: kw  # type: ignore[attr-defined]
+        pipe_opts_mod.PdfPipelineOptions = lambda: types.SimpleNamespace()  # type: ignore[attr-defined]
+        doc_conv_mod = types.ModuleType("docling.document_converter")
+        doc_conv_mod.DocumentConverter = _FakeDocumentConverter  # type: ignore[attr-defined]
+        doc_conv_mod.ImageFormatOption = lambda **kw: kw  # type: ignore[attr-defined]
+        doc_conv_mod.PdfFormatOption = lambda **kw: kw  # type: ignore[attr-defined]
+
+        fake_modules = {
+            "docling": types.ModuleType("docling"),
+            "docling.datamodel": types.ModuleType("docling.datamodel"),
+            "docling.datamodel.base_models": base_models_mod,
+            "docling.datamodel.pipeline_options": pipe_opts_mod,
+            "docling.document_converter": doc_conv_mod,
+        }
+
+        async def _run_batch() -> list[object]:
+            return await asyncio.gather(
+                *(engine.predict_page(Path(f"page_{i}.png"), spec, 10.0) for i in range(4))
+            )
+
+        with patch.dict(sys.modules, fake_modules):
+            preds = asyncio.run(_run_batch())
+
+        self.assertEqual(init_count, 1)
+        self.assertEqual(max_in_flight, 1)
+        for pred in preds:
+            self.assertTrue(pred.success, msg=getattr(pred, "error", ""))
+            self.assertEqual(pred.text, "เอกสารทดสอบ")
 
 
 if __name__ == "__main__":
