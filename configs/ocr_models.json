@@ -130,18 +130,21 @@
         "--max-model-len",
         "40960",
         "--gpu-memory-utilization",
-        "0.35",
+        "0.45",
         "--limit-mm-per-prompt",
         "{\"image\": 1}",
+        "--mm-processor-kwargs",
+        "{\"min_pixels\": 2048, \"max_pixels\": 16777216}",
         "--default-chat-template-kwargs",
         "{\"enable_thinking\": false}",
         "--enforce-eager"
       ],
-      "user_prompt": "- Extract layout information from the provided PDF image.\n- For each layout element, output its bbox, category, and the text content within the bbox.\n- Bbox format: [x1, y1, x2, y2].\n- Allowed layout categories: ['header', 'title', 'text', 'figure', 'table', 'formula', 'figure_caption', 'table_caption', 'formula_caption', 'figure_footnote', 'table_footnote', 'page_footnote', 'footer'].\n- Text extraction and formatting: 1) For 'figure', the text field must be an empty string.",
+      "user_prompt": "- Extract layout information from the provided PDF image.\n- For each layout element, output its bbox, category, and the text content within the bbox.\n- Bbox format: [x1, y1, x2, y2].\n- Allowed layout categories: ['header', 'title', 'text', 'figure', 'table', 'formula', 'figure_caption', 'table_caption', 'formula_caption', 'figure_footnote', 'table_footnote', 'page_footnote', 'footer'].\n- Text extraction and formatting:\n  1) For 'figure', the text field must be an empty string.\n  2) For 'formula', format text as LaTeX.\n  3) For 'table', format text as HTML.\n  4) For all other categories (e.g., text, title), format text as Markdown.\n- The output text must be exactly the original text from the image, with no translation or rewriting.\n- Sort all layout elements in human reading order.\n- Final output must be a single JSON object.",
       "temperature": 0.0,
       "max_tokens": 16384,
-      "concurrency": 8,
+      "concurrency": 4,
       "extra_body": {
+        "repetition_penalty": 1.05,
         "chat_template_kwargs": {
           "enable_thinking": false
         }

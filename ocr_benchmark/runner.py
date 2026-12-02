@@ -24,7 +24,7 @@ from ocr_benchmark.dataset import (
     prepare_benchmark_dataset,
     save_gt_override,
 )
-from ocr_benchmark.engines import create_ocr_engine
+from ocr_benchmark.engines import _extract_typhoon_text_and_boxes, create_ocr_engine
 from ocr_benchmark.lifecycle import DockerModelOrchestrator, pull_model_weights, purge_model_weights
 from ocr_benchmark.metrics import PageEvalMetrics, aggregate_model_metrics, evaluate_page
 from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
@@ -468,6 +468,41 @@ def _resolve_latest_run_dir(output_dir: Path, run_id: str | None) -> Path:
     return dirs[0]
 
 
+def _normalize_saved_typhoon_record(rec: dict[str, Any], model_name: str) -> None:
+    """Re-run Typhoon JSON extraction & 0..1000 bbox scaling on saved predictions."""
+    if "typhoon" not in model_name.lower():
+        return
+    pred_raw = str(rec.get("prediction", ""))
+    cleaned_pred, salvaged_boxes = _extract_typhoon_text_and_boxes(pred_raw)
+    if cleaned_pred != pred_raw:
+        rec.setdefault("prediction_raw", pred_raw)
+        rec["prediction"] = cleaned_pred
+    if salvaged_boxes:
+        rec["pred_boxes"] = salvaged_boxes
+        return
+    boxes = rec.get("pred_boxes")
+    if isinstance(boxes, list) and boxes:
+        max_c = 0.0
+        for b in boxes:
+            if not isinstance(b, dict):
+                continue
+            for v in (b.get("bbox") or [])[:4]:
+                try:
+                    max_c = max(max_c, abs(float(v)))
+                except (TypeError, ValueError):
+                    pass
+            for pt in (b.get("polygon") or [])[:4]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    try:
+                        max_c = max(max_c, abs(float(pt[0])), abs(float(pt[1])))
+                    except (TypeError, ValueError):
+                        pass
+        if 1.05 < max_c <= 1005.0:
+            for b in boxes:
+                if isinstance(b, dict) and b.get("coord_mode", "auto") == "auto":
+                    b["coord_mode"] = "norm_1000"
+
+
 def re_evaluate_run(
     bench_config: OCRBenchmarkConfig,
     run_id: str | None = None,
@@ -591,6 +626,7 @@ def re_evaluate_run(
                     rec["gt_edited"] = True
                     rec["ground_truth"] = ov["ground_truth"]
                     rec["ground_truth_table"] = str(ov.get("ground_truth_table") or "")
+            _normalize_saved_typhoon_record(rec, spec.name)
             gt_raw = str(rec.get("ground_truth", ""))
             pred_raw = str(rec.get("prediction", ""))
             gt_tbl = str(rec.get("ground_truth_table") or gt_table_by_doc.get(d_id, ""))
@@ -832,6 +868,7 @@ def _update_gt_in_single_run_dir(
             target_rec["ground_truth"] = new_ground_truth
             target_rec["ground_truth_table"] = gt_tbl
 
+            _normalize_saved_typhoon_record(target_rec, model_dir.name)
             old_pm = PageEvalMetrics.from_dict(target_rec.get("metrics", {}))
             pm, gt_norm, pred_norm, opcodes = evaluate_page(
                 doc_id=doc_id,

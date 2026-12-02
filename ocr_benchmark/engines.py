@@ -151,65 +151,251 @@ def _bbox_to_polygon(x1: float, y1: float, x2: float, y2: float) -> list[list[fl
     return [[lx, ty], [rx, ty], [rx, by], [lx, by]]
 
 
+_JSON_ESCAPE_RE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _unescape_json_str_fragment(text: str) -> str:
+    """Decode standard JSON string escapes inside a salvaged fragment."""
+
+    def _repl(m: re.Match[str]) -> str:
+        esc = m.group(1)
+        if esc.startswith("u") and len(esc) == 5:
+            try:
+                return chr(int(esc[1:], 16))
+            except ValueError:
+                return m.group(0)
+        return _JSON_SIMPLE_ESCAPES.get(esc, esc)
+
+    return _JSON_ESCAPE_RE.sub(_repl, text)
+
+
+def _salvage_typhoon_json_items(stripped: str) -> tuple[list[dict[str, Any]], bool]:
+    """Recover layout objects from truncated or slightly malformed Typhoon JSON output."""
+    items: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    cursor = 0
+    n = len(stripped)
+    schema_keys = {"bbox", "category", "text", "polygon"}
+    wrapper_keys = ("elements", "layouts", "blocks", "pages")
+
+    while cursor < n:
+        pos = stripped.find("{", cursor)
+        if pos == -1:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(stripped, pos)
+            if isinstance(obj, dict):
+                wrapped = next((obj.get(k) for k in wrapper_keys if isinstance(obj.get(k), list)), None)
+                if wrapped is not None:
+                    items.extend(x for x in wrapped if isinstance(x, dict))
+                elif schema_keys.intersection(obj.keys()):
+                    items.append(obj)
+            cursor = max(end_pos, pos + 1)
+            continue
+        except json.JSONDecodeError:
+            pass
+
+        next_obj_m = re.search(r"\}\s*,\s*\{", stripped[pos + 1 :])
+        if next_obj_m:
+            chunk = stripped[pos : pos + 1 + next_obj_m.start() + 1]
+            cursor = pos + 1 + next_obj_m.end() - 1
+        else:
+            chunk = stripped[pos:]
+            cursor = n
+
+        salvaged: dict[str, Any] = {}
+        bbox_m = re.search(
+            r'"bbox"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]',
+            chunk,
+        )
+        if bbox_m:
+            salvaged["bbox"] = [float(bbox_m.group(i)) for i in range(1, 5)]
+
+        cat_m = re.search(r'"category"\s*:\s*"([^"]*)"', chunk)
+        if cat_m:
+            salvaged["category"] = cat_m.group(1)
+
+        if next_obj_m:
+            txt_m = re.search(r'"text"\s*:\s*"([\s\S]*?)"(?:\s*,\s*"|\s*\}\s*$)', chunk)
+            if not txt_m:
+                txt_m = re.search(r'"text"\s*:\s*"([\s\S]*)"', chunk)
+        else:
+            txt_m = re.search(r'"text"\s*:\s*"((?:\\.|[^"\\])*)"?', chunk)
+        if txt_m:
+            salvaged["text"] = _unescape_json_str_fragment(txt_m.group(1))
+
+        if salvaged:
+            items.append(salvaged)
+
+    return items, bool(items)
+
+
 def _extract_typhoon_text_and_boxes(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
-    """If Typhoon OCR2 returned JSON layout blocks, extract text and boxes in reading order."""
+    """If Typhoon OCR2 returned JSON layout blocks (even truncated), extract text and boxes in reading order."""
     stripped = raw_text.strip()
     if stripped.startswith("```"):
-        stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", stripped, flags=re.DOTALL).strip()
+        stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", stripped)
+        stripped = re.sub(r"\s*```$", "", stripped).strip()
+    elif "```" in stripped:
+        fence_m = re.search(r"```(?:json|[a-zA-Z0-9_-]*)\s*([\s\S]*?)(?:```|$)", stripped)
+        if fence_m and ('"bbox"' in fence_m.group(1) or '"text"' in fence_m.group(1)):
+            stripped = fence_m.group(1).strip()
+
     if not (stripped.startswith("[") or stripped.startswith("{")):
-        return raw_text, []
+        start_m = re.search(
+            r'(\[\s*\{|\{\s*"(?:elements|layouts|blocks|pages|bbox|category|text)")',
+            stripped,
+        )
+        if not start_m:
+            return raw_text, []
+        stripped = stripped[start_m.start() :]
+
+    items: list[Any] | None = None
+    saw_layout_schema = False
     try:
         parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            for key in ("elements", "layouts", "blocks", "pages"):
+                if isinstance(parsed.get(key), list):
+                    items = parsed[key]
+                    saw_layout_schema = True
+                    break
+            else:
+                if any(k in parsed for k in ("bbox", "category", "text", "polygon")):
+                    items = [parsed]
+                    saw_layout_schema = True
+                elif isinstance(parsed.get("text"), str):
+                    return parsed["text"], []
+        elif isinstance(parsed, list):
+            items = parsed
+            if len(parsed) == 0:
+                saw_layout_schema = True
     except json.JSONDecodeError:
+        salvaged, ok = _salvage_typhoon_json_items(stripped)
+        if not ok:
+            return raw_text, []
+        items = salvaged
+        saw_layout_schema = True
+
+    if not isinstance(items, list):
         return raw_text, []
-    if isinstance(parsed, dict):
-        for key in ("elements", "layouts", "blocks", "pages"):
-            if isinstance(parsed.get(key), list):
-                parsed = parsed[key]
-                break
-        else:
-            if isinstance(parsed.get("text"), str):
-                return parsed["text"], []
-    if isinstance(parsed, list):
-        parts: list[str] = []
-        boxes: list[dict[str, Any]] = []
-        for item in parsed:
-            if not isinstance(item, dict):
-                continue
-            txt = str(item.get("text", "")).strip()
-            if not txt:
-                continue
-            parts.append(txt)
-            raw_bbox = item.get("bbox")
-            raw_poly = item.get("polygon")
-            if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
-                x1, y1, x2, y2 = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]), float(raw_bbox[3]))
-                boxes.append(
-                    {
-                        "text": txt,
-                        "bbox": [x1, y1, x2, y2],
-                        "polygon": _bbox_to_polygon(x1, y1, x2, y2),
-                        "coord_mode": "auto",
-                        "score": None,
-                        "category": str(item.get("category", "")),
-                    }
+
+    max_coord = 0.0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_bbox = item.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+            for v in raw_bbox[:4]:
+                try:
+                    max_coord = max(max_coord, abs(float(v)))
+                except (TypeError, ValueError):
+                    pass
+        raw_poly = item.get("polygon")
+        if isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 4:
+            for pt in raw_poly[:4]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    try:
+                        max_coord = max(max_coord, abs(float(pt[0])), abs(float(pt[1])))
+                    except (TypeError, ValueError):
+                        pass
+
+    if max_coord <= 1.05:
+        coord_mode = "norm_1"
+    elif max_coord <= 1005.0:
+        coord_mode = "norm_1000"
+    else:
+        coord_mode = "auto"
+
+    parts: list[str] = []
+    boxes: list[dict[str, Any]] = []
+    seen_box_text: set[tuple[int, int, int, int, str]] = set()
+    prev_txt = ""
+    repeat_streak = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if any(k in item for k in ("bbox", "category", "text", "polygon")):
+            saw_layout_schema = True
+
+        txt = str(item.get("text", "") or "").strip()
+        cat = str(item.get("category", "") or "").strip()
+
+        raw_bbox = item.get("bbox")
+        raw_poly = item.get("polygon")
+        coords_bbox: tuple[float, float, float, float] | None = None
+        poly_pts: list[list[float]] | None = None
+
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+            try:
+                coords_bbox = (
+                    float(raw_bbox[0]),
+                    float(raw_bbox[1]),
+                    float(raw_bbox[2]),
+                    float(raw_bbox[3]),
                 )
-            elif isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 4:
+            except (TypeError, ValueError):
+                coords_bbox = None
+        elif isinstance(raw_poly, (list, tuple)) and len(raw_poly) >= 4:
+            try:
                 pts = [[float(p[0]), float(p[1])] for p in raw_poly[:4]]
                 xs = [p[0] for p in pts]
                 ys = [p[1] for p in pts]
-                boxes.append(
-                    {
-                        "text": txt,
-                        "bbox": [min(xs), min(ys), max(xs), max(ys)],
-                        "polygon": pts,
-                        "coord_mode": "auto",
-                        "score": None,
-                        "category": str(item.get("category", "")),
-                    }
-                )
-        if parts:
-            return "\n".join(parts), boxes
+                poly_pts = pts
+                coords_bbox = (min(xs), min(ys), max(xs), max(ys))
+            except (TypeError, ValueError, IndexError):
+                poly_pts = None
+
+        if not txt or cat.lower() == "figure":
+            continue
+
+        if coords_bbox is not None:
+            box_key = (
+                round(coords_bbox[0]),
+                round(coords_bbox[1]),
+                round(coords_bbox[2]),
+                round(coords_bbox[3]),
+                txt,
+            )
+            if box_key in seen_box_text:
+                continue
+            seen_box_text.add(box_key)
+
+        if txt == prev_txt:
+            repeat_streak += 1
+            if (len(txt) >= 12 and repeat_streak >= 1) or repeat_streak >= 2:
+                continue
+        else:
+            prev_txt = txt
+            repeat_streak = 0
+
+        parts.append(txt)
+        if coords_bbox is not None:
+            x1, y1, x2, y2 = coords_bbox
+            boxes.append(
+                {
+                    "text": txt,
+                    "bbox": [x1, y1, x2, y2],
+                    "polygon": poly_pts if poly_pts is not None else _bbox_to_polygon(x1, y1, x2, y2),
+                    "coord_mode": coord_mode,
+                    "score": None,
+                    "category": cat,
+                }
+            )
+
+    if parts or saw_layout_schema:
+        return "\n".join(parts), boxes
     return raw_text, []
 
 

@@ -1108,6 +1108,106 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertTrue(pred.success, msg=getattr(pred, "error", ""))
             self.assertEqual(pred.text, "เอกสารทดสอบ")
 
+    def test_typhoon_truncated_json_salvage_dedup_and_full_prompt_config(self) -> None:
+        from ocr_benchmark.engines import _extract_typhoon_text_and_boxes
+
+        root = Path(__file__).resolve().parent.parent
+        for cfg_name in ("ocr_models.yaml", "ocr_models.json"):
+            _, models = load_ocr_config(root / "configs" / cfg_name)
+            ty_spec = models["typhoon-ocr-2"]
+            self.assertIn("Final output must be a single JSON object.", ty_spec.user_prompt)
+            self.assertIn("3) For 'table', format text as HTML.", ty_spec.user_prompt)
+            self.assertIn("--mm-processor-kwargs", ty_spec.vllm_serve_args)
+            self.assertEqual(ty_spec.extra_body.get("repetition_penalty"), 1.05)
+            self.assertEqual(ty_spec.concurrency, 4)
+
+        yaml_text = (root / "configs" / "ocr_models.yaml").read_text(encoding="utf-8")
+        ty_yaml_block = yaml_text.split('name: "typhoon-ocr-2"', 1)[1].split("- name:", 1)[0]
+        self.assertIn("Final output must be a single JSON object.", ty_yaml_block)
+        self.assertIn("--mm-processor-kwargs", ty_yaml_block)
+        self.assertIn("concurrency: 4", ty_yaml_block)
+
+        loop_obj = '{"bbox": [100, 150, 700, 190], "category": "text", "text": "เรื่อง การเบิกจ่ายงบประมาณซ้ำซ้อน"}'
+        truncated_json = (
+            "```json\n[\n"
+            '  {"bbox": [400, 40, 600, 80], "category": "title", "text": "บันทึกข้อความ"},\n'
+            '  {"bbox": [10, 20, 200, 90], "category": "figure", "text": ""},\n'
+            + ",\n".join([loop_obj] * 10)
+            + ',\n  {"bbox": [120, 300, 800, 340], "category": "text", "text": "ขอแสดงความนับถือ'
+        )
+        extracted_text, boxes = _extract_typhoon_text_and_boxes(truncated_json)
+        self.assertIn("บันทึกข้อความ", extracted_text)
+        self.assertIn("เรื่อง การเบิกจ่ายงบประมาณซ้ำซ้อน", extracted_text)
+        self.assertIn("ขอแสดงความนับถือ", extracted_text)
+        self.assertEqual(extracted_text.count("เรื่อง การเบิกจ่ายงบประมาณซ้ำซ้อน"), 1)
+        self.assertNotIn('"bbox"', extracted_text)
+        self.assertNotIn('"category"', extracted_text)
+        self.assertGreaterEqual(len(boxes), 3)
+        self.assertTrue(all(b.get("coord_mode") == "norm_1000" for b in boxes))
+
+        fig_only_text, fig_only_boxes = _extract_typhoon_text_and_boxes(
+            '[{"bbox": [10, 20, 300, 400], "category": "figure", "text": ""}]'
+        )
+        self.assertEqual(fig_only_text, "")
+        self.assertEqual(fig_only_boxes, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            out_dir = tmp_path / "out"
+            run_id = "run_typhoon_salvage"
+            model_dir = out_dir / run_id / "models" / "typhoon-ocr-2"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            from dataclasses import asdict
+
+            gt_text = "บันทึกข้อความ\nเรื่อง การเบิกจ่ายงบประมาณซ้ำซ้อน\nขอแสดงความนับถือ"
+            initial_pm, _, _, _ = evaluate_page(
+                doc_id="doc_typhoon_1",
+                config_name="budget",
+                gt_raw=gt_text,
+                pred_raw=truncated_json,
+                latency_ms=1200.0,
+                success=True,
+            )
+            self.assertGreater(initial_pm.cer, 0.5)
+            rec = {
+                "sample_index": 0,
+                "doc_id": "doc_typhoon_1",
+                "config_name": "budget",
+                "image_path": str(tmp_path / "missing.png"),
+                "ground_truth": gt_text,
+                "ground_truth_table": "",
+                "prediction": truncated_json,
+                "pred_boxes": [],
+                "metrics": asdict(initial_pm),
+            }
+            (model_dir / "predictions.jsonl").write_text(
+                json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            (out_dir / run_id / "sample_manifest_100.json").write_text(
+                json.dumps(
+                    {
+                        "dataset_id": "narawit16/thai-govern-test-ocr",
+                        "total_human_verified_found": 1,
+                        "sample_size": 1,
+                        "samples": [{"sample_index": 0, "doc_id": "doc_typhoon_1", "ground_truth": gt_text}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = OCRBenchmarkConfig(data_dir=str(data_dir), output_dir=str(out_dir), save_diff_images=False)
+            res = re_evaluate_run(bench_config=cfg, run_id=run_id, save_diffs=False)
+            ty_entry = next(m for m in res["results"] if m["model"]["name"] == "typhoon-ocr-2")
+            self.assertAlmostEqual(ty_entry["metrics"]["micro_cer"], 0.0, places=5)
+
+            rewritten = json.loads((model_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(rewritten["prediction_raw"], truncated_json)
+            self.assertEqual(rewritten["prediction"], gt_text)
+
 
 if __name__ == "__main__":
     unittest.main()
