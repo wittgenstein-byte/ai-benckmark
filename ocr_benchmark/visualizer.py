@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import shutil
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,6 @@ from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.table_parser import flatten_document_for_eval
 
 _THAI_FONT_CANDIDATES = (
-    "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansThaiUI-Regular.ttf",
     "/usr/share/fonts/opentype/tlwg/Loma.otf",
     "/usr/share/fonts/truetype/tlwg/Loma.ttf",
     "/usr/share/fonts/truetype/tlwg/Waree.ttf",
@@ -32,6 +31,8 @@ _THAI_FONT_CANDIDATES = (
     "C:/Windows/Fonts/tahoma.ttf",
     "C:/Windows/Fonts/leelawui.ttf",
     "C:/Windows/Fonts/cordia.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansThaiUI-Regular.ttf",
 )
 
 
@@ -110,6 +111,33 @@ def _render_fallback_png(
     out_path.write_bytes(encode_rgb_png(width, height, rows))
 
 
+_THAI_COMBINING_MARKS = frozenset(
+    "\u0e31\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e3a"
+    "\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d\u0e4e"
+)
+
+
+def _split_thai_wrap_chunks(text: str, target_len: int = 12) -> list[str]:
+    """Split text into wrap chunks without detaching Thai/Unicode combining marks."""
+    clusters: list[str] = []
+    for ch in text:
+        if clusters and (ch in _THAI_COMBINING_MARKS or unicodedata.combining(ch) != 0):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+    chunks: list[str] = []
+    buf = ""
+    for cl in clusters:
+        if buf and len(buf) + len(cl) > target_len:
+            chunks.append(buf)
+            buf = cl
+        else:
+            buf += cl
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
 def _draw_highlighted_tokens(
     draw: Any,
     tokens: list[tuple[str, str]],
@@ -136,7 +164,7 @@ def _draw_highlighted_tokens(
         if not text:
             continue
         fill_bg, fill_fg = palette.get(op, (None, (15, 23, 42)))
-        chunks = [text[i : i + 12] for i in range(0, len(text), 12)]
+        chunks = _split_thai_wrap_chunks(text, target_len=12)
         for chunk in chunks:
             bbox = draw.textbbox((0, 0), chunk, font=font)
             w = max(4, bbox[2] - bbox[0])

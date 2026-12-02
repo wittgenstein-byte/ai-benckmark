@@ -1208,6 +1208,17 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertEqual(rewritten["prediction_raw"], truncated_json)
             self.assertEqual(rewritten["prediction"], gt_text)
 
+    def test_visualizer_prefers_bilingual_thai_latin_fonts_and_preserves_clusters(self) -> None:
+        from ocr_benchmark.visualizer import _THAI_FONT_CANDIDATES, _split_thai_wrap_chunks
+
+        loma_idx = next(i for i, p in enumerate(_THAI_FONT_CANDIDATES) if "Loma.otf" in p)
+        noto_idx = next(i for i, p in enumerate(_THAI_FONT_CANDIDATES) if "NotoSansThai-Regular.ttf" in p)
+        self.assertLess(loma_idx, noto_idx)
+
+        chunks = _split_thai_wrap_chunks("เจ้าหน้าที่เที่ยงธรรม", target_len=12)
+        self.assertTrue(all(not c[0] in "\u0e31\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c" for c in chunks))
+        self.assertEqual("".join(chunks), "เจ้าหน้าที่เที่ยงธรรม")
+
 
 if __name__ == "__main__":
     unittest.main()
