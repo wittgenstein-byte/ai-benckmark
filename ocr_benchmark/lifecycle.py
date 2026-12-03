@@ -123,14 +123,17 @@ def pull_model_weights(
             if proc.returncode != 0:
                 raise RuntimeError(f"Failed to download {spec.hf_repo_id}: {proc.stderr.strip()}")
     elif spec.engine_type == "docling_easyocr":
-        env = dict(os.environ, **env_overrides)
-        subprocess.run(
-            ["docling-tools", "models", "download", "easyocr", "--easyocr-lang", "th", "--easyocr-lang", "en"],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        os.environ.update(env_overrides)
+        docling_cli = shutil.which("docling-tools")
+        if docling_cli:
+            env = dict(os.environ, **env_overrides)
+            subprocess.run(
+                [docling_cli, "models", "download", "easyocr", "--easyocr-lang", "th", "--easyocr-lang", "en"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
     elif spec.engine_type == "paddleocr_v5_thai":
         os.environ.update(env_overrides)
 

@@ -1108,6 +1108,13 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertTrue(pred.success, msg=getattr(pred, "error", ""))
             self.assertEqual(pred.text, "เอกสารทดสอบ")
 
+        from ocr_benchmark.lifecycle import pull_model_weights
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("ocr_benchmark.lifecycle.shutil.which", return_value=None):
+                pull_res = pull_model_weights(spec, Path(tmp))
+            self.assertTrue(pull_res.cache_dir.exists())
+
     def test_typhoon_truncated_json_salvage_dedup_and_full_prompt_config(self) -> None:
         from ocr_benchmark.engines import _extract_typhoon_text_and_boxes
 
