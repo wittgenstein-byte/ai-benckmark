@@ -26,13 +26,29 @@ from ocr_benchmark.table_parser import flatten_document_for_eval
 _THAI_FONT_CANDIDATES = (
     "/usr/share/fonts/opentype/tlwg/Loma.otf",
     "/usr/share/fonts/truetype/tlwg/Loma.ttf",
+    "/usr/share/fonts/thai-scalable/Loma.otf",
+    "/usr/share/fonts/thai-scalable/Loma.ttf",
     "/usr/share/fonts/truetype/tlwg/Waree.ttf",
+    "/usr/share/fonts/thai-scalable/Waree.ttf",
     "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+    "/usr/share/fonts/thai-scalable/Garuda.ttf",
     "C:/Windows/Fonts/tahoma.ttf",
     "C:/Windows/Fonts/leelawui.ttf",
     "C:/Windows/Fonts/cordia.ttc",
+    "/usr/share/fonts/google-droid-sans-fonts/DroidSansThai.ttf",
+    "/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansThaiUI-Regular.ttf",
+)
+
+_LATIN_FONT_CANDIDATES = (
+    "/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf",
+    "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/opentype/tlwg/Loma.otf",
+    "C:/Windows/Fonts/tahoma.ttf",
 )
 
 
@@ -46,16 +62,93 @@ def build_diff_spans(gt_norm: str, pred_norm: str, opcodes: list[Opcode]) -> lis
     return spans
 
 
-def _find_thai_font(size: int) -> Any:
+def _load_default_font(ImageFont: Any, size: int) -> Any:
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _find_latin_font(size: int) -> Any:
     from PIL import ImageFont  # type: ignore
 
-    for candidate in _THAI_FONT_CANDIDATES:
+    for candidate in _LATIN_FONT_CANDIDATES:
         if Path(candidate).exists():
             try:
                 return ImageFont.truetype(candidate, size=size)
             except Exception:
                 continue
-    return ImageFont.load_default()
+    return _load_default_font(ImageFont, size)
+
+
+def _find_font_pair(size: int) -> tuple[Any, Any | None]:
+    """Return `(thai_font, latin_fallback_font)` so Thai-only fonts never render ASCII as tofu."""
+    from PIL import ImageFont  # type: ignore
+
+    for candidate in _THAI_FONT_CANDIDATES:
+        if Path(candidate).exists():
+            try:
+                font = ImageFont.truetype(candidate, size=size)
+                thai_only = "NotoSansThai" in candidate or "DroidSansThai" in candidate
+                return font, (_find_latin_font(size) if thai_only else None)
+            except Exception:
+                continue
+    return _load_default_font(ImageFont, size), None
+
+
+def _find_thai_font(size: int) -> Any:
+    font, _ = _find_font_pair(size)
+    return font
+
+
+def _split_script_runs(text: str) -> list[tuple[bool, str]]:
+    """Split text into contiguous `(is_thai, substring)` runs for mixed-font rendering."""
+    if not text:
+        return []
+    runs: list[tuple[bool, str]] = []
+    cur_thai = "\u0e00" <= text[0] <= "\u0e7f"
+    buf = [text[0]]
+    for ch in text[1:]:
+        is_th = "\u0e00" <= ch <= "\u0e7f"
+        if is_th == cur_thai:
+            buf.append(ch)
+        else:
+            runs.append((cur_thai, "".join(buf)))
+            cur_thai = is_th
+            buf = [ch]
+    runs.append((cur_thai, "".join(buf)))
+    return runs
+
+
+def _measure_text_width(draw: Any, text: str, font_thai: Any, font_latin: Any | None = None) -> int:
+    if font_latin is None:
+        bbox = draw.textbbox((0, 0), text, font=font_thai)
+        return max(0, int(bbox[2] - bbox[0]))
+    total = 0
+    for is_th, seg in _split_script_runs(text):
+        fnt = font_thai if is_th else font_latin
+        bbox = draw.textbbox((0, 0), seg, font=fnt)
+        total += max(0, int(bbox[2] - bbox[0]))
+    return total
+
+
+def _draw_text_mixed(
+    draw: Any,
+    xy: tuple[int, int],
+    text: str,
+    fill: tuple[int, int, int],
+    font_thai: Any,
+    font_latin: Any | None = None,
+) -> None:
+    if font_latin is None:
+        draw.text(xy, text, fill=fill, font=font_thai)
+        return
+    x, y = xy
+    for is_th, seg in _split_script_runs(text):
+        fnt = font_thai if is_th else font_latin
+        draw.text((x, y), seg, fill=fill, font=fnt)
+        bbox = draw.textbbox((0, 0), seg, font=fnt)
+        x += max(0, int(bbox[2] - bbox[0]))
 
 
 def _render_fallback_png(
@@ -146,6 +239,7 @@ def _draw_highlighted_tokens(
     y_start: int,
     max_width: int,
     max_y: int,
+    font_latin: Any | None = None,
 ) -> int:
     """Draw colored inline character/span tokens with automatic line wrapping."""
     x = x_start
@@ -166,22 +260,23 @@ def _draw_highlighted_tokens(
         fill_bg, fill_fg = palette.get(op, (None, (15, 23, 42)))
         chunks = _split_thai_wrap_chunks(text, target_len=12)
         for chunk in chunks:
-            bbox = draw.textbbox((0, 0), chunk, font=font)
-            w = max(4, bbox[2] - bbox[0])
+            w = max(4, _measure_text_width(draw, chunk, font, font_latin))
             if x + w > x_start + max_width:
                 x = x_start
                 y += line_h
                 if y + line_h > max_y:
-                    draw.text(
+                    _draw_text_mixed(
+                        draw,
                         (x_start, max_y - line_h),
                         "... (truncated in PNG; see HTML diff for full page)",
-                        fill=(100, 116, 139),
-                        font=font,
+                        (100, 116, 139),
+                        font,
+                        font_latin,
                     )
                     return max_y
             if fill_bg is not None:
                 draw.rectangle([x - 1, y + 1, x + w + 1, y + line_h - 3], fill=fill_bg)
-            draw.text((x, y), chunk, fill=fill_fg, font=font)
+            _draw_text_mixed(draw, (x, y), chunk, fill_fg, font, font_latin)
             x += w
     return y + line_h
 
@@ -201,9 +296,9 @@ def _render_pillow_png(
     img = Image.new("RGB", (canvas_w, canvas_h), (248, 250, 252))
     draw = ImageDraw.Draw(img)
 
-    font_title = _find_thai_font(22)
-    font_sub = _find_thai_font(16)
-    font_body = _find_thai_font(17)
+    font_title, font_title_latin = _find_font_pair(22)
+    font_sub, font_sub_latin = _find_font_pair(16)
+    font_body, font_body_latin = _find_font_pair(17)
 
     # Top header bar with Track 1 & Track 2 summary
     draw.rectangle([0, 0, canvas_w, 78], fill=(15, 23, 42))
@@ -225,16 +320,18 @@ def _render_pillow_png(
         f"Sub: {page_metrics.substitutions}  Ins: {page_metrics.insertions}{teds_txt}  |  "
         f"Page: {page_metrics.latency_ms:.1f}ms{p95_txt}"
     )
-    draw.text((24, 12), title, fill=(248, 250, 252), font=font_title)
-    draw.text((24, 44), stats, fill=(148, 163, 184), font=font_sub)
+    _draw_text_mixed(draw, (24, 12), title, (248, 250, 252), font_title, font_title_latin)
+    _draw_text_mixed(draw, (24, 44), stats, (148, 163, 184), font_sub, font_sub_latin)
 
     # Left panel: source image with colored bounding-box & polygon overlays
     draw.rectangle([20, 96, 864, 1140], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-    draw.text(
+    _draw_text_mixed(
+        draw,
         (34, 104),
         "Document Overlay — Green=OK | Orange=Misread | Red=Missed | Blue=Relocated",
-        fill=(51, 65, 85),
-        font=font_sub,
+        (51, 65, 85),
+        font_sub,
+        font_sub_latin,
     )
     if source_image_path.exists():
         try:
@@ -245,15 +342,17 @@ def _render_pillow_png(
             )
             img.paste(annotated_thumb, (32, 134))
         except Exception:
-            draw.text((34, 150), "[Unable to decode source image]", fill=(185, 28, 28), font=font_body)
+            _draw_text_mixed(draw, (34, 150), "[Unable to decode source image]", (185, 28, 28), font_body, font_body_latin)
 
     # Right top panel: Ground Truth with missed / relocated / misread highlights
     draw.rectangle([884, 96, 1780, 604], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-    draw.text(
+    _draw_text_mixed(
+        draw,
         (898, 104),
         "Ground Truth — Red=Missed | Orange=Misread | Blue=Relocated in Table",
-        fill=(30, 41, 59),
-        font=font_sub,
+        (30, 41, 59),
+        font_sub,
+        font_sub_latin,
     )
     gt_tokens: list[tuple[str, str]] = []
     for sp in spans:
@@ -269,15 +368,17 @@ def _render_pillow_png(
             gt_tokens.append(("replace", g_txt))
         elif op == "equal":
             gt_tokens.append(("equal", g_txt))
-    _draw_highlighted_tokens(draw, gt_tokens, font_body, 900, 136, 864, 594)
+    _draw_highlighted_tokens(draw, gt_tokens, font_body, 900, 136, 864, 594, font_latin=font_body_latin)
 
     # Right bottom panel: OCR output with inline highlights + true missing / relocated badges
     draw.rectangle([884, 620, 1780, 1140], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-    draw.text(
+    _draw_text_mixed(
+        draw,
         (898, 628),
         "OCR Output — Green=OK | Orange=Wrong | Yellow=Extra | Blue=Relocated | Red=[Missing]",
-        fill=(30, 41, 59),
-        font=font_sub,
+        (30, 41, 59),
+        font_sub,
+        font_sub_latin,
     )
     pred_tokens: list[tuple[str, str]] = []
     for sp in spans:
@@ -300,7 +401,7 @@ def _render_pillow_png(
                 continue
             snippet = g_txt if len(g_txt) <= 18 else g_txt[:15] + "..."
             pred_tokens.append(("delete", f"[ตก:{snippet}]"))
-    _draw_highlighted_tokens(draw, pred_tokens, font_body, 900, 660, 864, 1128)
+    _draw_highlighted_tokens(draw, pred_tokens, font_body, 900, 660, 864, 1128, font_latin=font_body_latin)
 
     img.save(out_path, format="PNG")
 
