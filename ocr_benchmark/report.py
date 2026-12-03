@@ -10,7 +10,8 @@ from typing import Any
 
 from llm_benchmark.monitor import BottleneckDiagnosis, SystemSummary
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
-from ocr_benchmark.metrics import ModelAggregateMetrics
+from ocr_benchmark.metrics import ModelAggregateMetrics, compute_paired_bootstrap_ci
+from ocr_benchmark.visualizer import sanitize_slug
 
 
 def _utc_iso() -> str:
@@ -31,6 +32,46 @@ def save_leaderboard_and_report(
         key=lambda r: (float(r["metrics"]["micro_cer"]), float(r["metrics"]["latency_p95_ms"])),
     )
 
+    records_by_model: dict[str, list[dict[str, Any]]] = {}
+    for item in sorted_results:
+        m_name = str(item.get("model", {}).get("name", ""))
+        if not m_name:
+            continue
+        pred_file = run_dir / "models" / sanitize_slug(m_name) / "predictions.jsonl"
+        if not pred_file.exists():
+            continue
+        by_doc: dict[str, dict[str, Any]] = {}
+        for line in pred_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            d_id = str(rec.get("doc_id", ""))
+            if d_id:
+                by_doc[d_id] = rec
+        if by_doc:
+            records_by_model[m_name] = list(by_doc.values())
+
+    bootstrap_ci: dict[str, Any] | None = None
+    if records_by_model:
+        baseline_name = str(sorted_results[0]["model"]["name"]) if sorted_results else None
+        bootstrap_ci = compute_paired_bootstrap_ci(
+            records_by_model,
+            baseline_model=baseline_name,
+        )
+        ci_models = bootstrap_ci.get("models", {})
+        for item in sorted_results:
+            m_name = str(item.get("model", {}).get("name", ""))
+            ci_info = ci_models.get(m_name)
+            if ci_info:
+                item["metrics"]["cer_ci95"] = [ci_info["cer"]["ci_low"], ci_info["cer"]["ci_high"]]
+                if ci_info.get("teds"):
+                    item["metrics"]["teds_ci95"] = [ci_info["teds"]["ci_low"], ci_info["teds"]["ci_high"]]
+                if ci_info.get("paired_vs_baseline"):
+                    item["metrics"]["paired_vs_baseline"] = ci_info["paired_vs_baseline"]
+
     leaderboard_payload = {
         "run_id": run_id,
         "generated_at_utc": _utc_iso(),
@@ -40,6 +81,7 @@ def save_leaderboard_and_report(
         "sample_size": manifest.get("sample_size", len(manifest.get("samples", []))),
         "latency_metric": "p95_only",
         "evaluation_tracks": ["text_recognition_flat_f1_cer", "table_structure_teds_validity"],
+        "bootstrap_ci": bootstrap_ci,
         "models": sorted_results,
     }
     lb_path = run_dir / "leaderboard.json"
@@ -105,6 +147,54 @@ def save_leaderboard_and_report(
             f"| {rank} | `{item['model']['name']}` | {teds_str} | {teds_s_str} | "
             f"{gt_tbl_pages} | {pred_tbl_pages} | {valid_str} | {note} |"
         )
+
+    if bootstrap_ci and bootstrap_ci.get("models"):
+        b_name = bootstrap_ci.get("baseline_model") or "-"
+        n_res = int(bootstrap_ci.get("n_resamples", 2000))
+        md_lines.extend([
+            "",
+            f"## ช่วงความเชื่อมั่น Paired Bootstrap 95% CI ({n_res:,} resamples, เทียบอันดับ 1: `{b_name}`)",
+            "",
+            "| อันดับ | โมเดล | CER [95% CI] | ΔCER vs #1 [95% CI] (p-val) | TEDS [95% CI] | ΔTEDS vs #1 [95% CI] (p-val) |",
+            "|---:|---|---|---|---|---|",
+        ])
+        ci_models = bootstrap_ci["models"]
+        for rank, item in enumerate(sorted_results, 1):
+            m_name = item["model"]["name"]
+            ci_info = ci_models.get(m_name)
+            if not ci_info:
+                continue
+            c = ci_info["cer"]
+            cer_ci_str = f"{c['estimate'] * 100:.2f}% [{c['ci_low'] * 100:.2f}%, {c['ci_high'] * 100:.2f}%]"
+            t = ci_info.get("teds")
+            teds_ci_str = (
+                f"{t['mean'] * 100:.2f}% [{t['ci_low'] * 100:.2f}%, {t['ci_high'] * 100:.2f}%]"
+                if t
+                else "N/A"
+            )
+            pv = ci_info.get("paired_vs_baseline")
+            if not pv:
+                d_cer_str = "Baseline (#1)"
+                d_teds_str = "Baseline (#1)" if t else "N/A"
+            else:
+                pc = pv["cer"]
+                sig_c = " *" if pc["significant"] else ""
+                d_cer_str = (
+                    f"{pc['delta'] * 100:+.2f}% [{pc['ci_low'] * 100:+.2f}%, {pc['ci_high'] * 100:+.2f}%] "
+                    f"(p={pc['p_value']:.4f}){sig_c}"
+                )
+                pt = pv.get("teds")
+                if pt:
+                    sig_t = " *" if pt["significant"] else ""
+                    d_teds_str = (
+                        f"{pt['delta'] * 100:+.2f}% [{pt['ci_low'] * 100:+.2f}%, {pt['ci_high'] * 100:+.2f}%] "
+                        f"(p={pt['p_value']:.4f}){sig_t}"
+                    )
+                else:
+                    d_teds_str = "N/A"
+            md_lines.append(
+                f"| {rank} | `{m_name}` | {cer_ci_str} | {d_cer_str} | {teds_ci_str} | {d_teds_str} |"
+            )
 
     md_lines.extend(["", "## รายละเอียดแต่ละโมเดลและโฟลเดอร์ภาพไฮไลต์จุดผิด + กรอบสีบนเอกสาร", ""])
     for item in sorted_results:

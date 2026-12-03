@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import random
 import re
 from collections import Counter
 from dataclasses import dataclass, fields
@@ -671,3 +672,200 @@ def aggregate_model_metrics(
         pages_with_pred_tables=pages_with_pred_tables,
         table_parse_validity_pct=table_parse_validity_pct,
     )
+
+
+def _quantile_sorted(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = max(0.0, min(1.0, q)) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _extract_page_stat_map(records: list[Any]) -> dict[str, dict[str, Any]]:
+    by_doc: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        if isinstance(rec, PageEvalMetrics):
+            doc_id = rec.doc_id
+            edits = int(rec.char_edits)
+            gt_chars = int(rec.gt_chars)
+            teds = rec.teds
+        elif isinstance(rec, dict):
+            m = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else rec
+            doc_id = str(rec.get("doc_id") or m.get("doc_id") or "")
+            edits = int(m.get("char_edits", 0))
+            gt_chars = int(m.get("gt_chars", 0))
+            teds = m.get("teds")
+        else:
+            continue
+        if not doc_id:
+            continue
+        by_doc[doc_id] = {
+            "char_edits": edits,
+            "gt_chars": gt_chars,
+            "teds": float(teds) if teds is not None else None,
+        }
+    return by_doc
+
+
+def _two_sided_bootstrap_p(diffs: list[float]) -> float:
+    if not diffs:
+        return 1.0
+    n = len(diffs)
+    p_le = sum(1 for d in diffs if d <= 0.0) / n
+    p_ge = sum(1 for d in diffs if d >= 0.0) / n
+    return min(1.0, 2.0 * min(p_le, p_ge))
+
+
+def compute_paired_bootstrap_ci(
+    records_by_model: dict[str, list[Any]],
+    baseline_model: str | None = None,
+    n_resamples: int = 2000,
+    ci_level: float = 0.95,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compute single-model and paired bootstrap confidence intervals for Micro CER and Mean TEDS."""
+    alpha_lo = (1.0 - ci_level) / 2.0
+    alpha_hi = 1.0 - alpha_lo
+    rng = random.Random(seed)
+
+    page_maps: dict[str, dict[str, dict[str, Any]]] = {
+        name: _extract_page_stat_map(recs)
+        for name, recs in records_by_model.items()
+        if recs
+    }
+    if not page_maps:
+        return {
+            "method": "paired_bootstrap",
+            "n_resamples": n_resamples,
+            "ci_level": ci_level,
+            "seed": seed,
+            "baseline_model": None,
+            "models": {},
+        }
+
+    per_model_stats: dict[str, dict[str, Any]] = {}
+    for name, doc_map in page_maps.items():
+        docs = sorted(doc_map.keys())
+        n_docs = len(docs)
+        edits_arr = [doc_map[d]["char_edits"] for d in docs]
+        gt_arr = [doc_map[d]["gt_chars"] for d in docs]
+        obs_cer = sum(edits_arr) / max(sum(gt_arr), 1)
+
+        cer_boot: list[float] = []
+        for _ in range(n_resamples):
+            idxs = [rng.randrange(n_docs) for _ in range(n_docs)]
+            s_ed = sum(edits_arr[i] for i in idxs)
+            s_gt = sum(gt_arr[i] for i in idxs)
+            cer_boot.append(s_ed / max(s_gt, 1))
+        cer_boot.sort()
+
+        teds_vals = [float(doc_map[d]["teds"]) for d in docs if doc_map[d]["teds"] is not None]
+        teds_ci: dict[str, Any] | None = None
+        if teds_vals:
+            m_tbl = len(teds_vals)
+            obs_teds = sum(teds_vals) / m_tbl
+            teds_boot: list[float] = []
+            for _ in range(n_resamples):
+                idxs = [rng.randrange(m_tbl) for _ in range(m_tbl)]
+                teds_boot.append(sum(teds_vals[i] for i in idxs) / m_tbl)
+            teds_boot.sort()
+            teds_ci = {
+                "n_table_pages": m_tbl,
+                "mean": round(obs_teds, 6),
+                "ci_low": round(_quantile_sorted(teds_boot, alpha_lo), 6),
+                "ci_high": round(_quantile_sorted(teds_boot, alpha_hi), 6),
+            }
+
+        per_model_stats[name] = {
+            "n_pages": n_docs,
+            "cer": {
+                "estimate": round(obs_cer, 6),
+                "ci_low": round(_quantile_sorted(cer_boot, alpha_lo), 6),
+                "ci_high": round(_quantile_sorted(cer_boot, alpha_hi), 6),
+            },
+            "teds": teds_ci,
+            "paired_vs_baseline": None,
+        }
+
+    chosen_baseline = baseline_model if baseline_model in page_maps else min(
+        page_maps.keys(),
+        key=lambda m: per_model_stats[m]["cer"]["estimate"],
+    )
+    base_map = page_maps[chosen_baseline]
+
+    for name, doc_map in page_maps.items():
+        if name == chosen_baseline:
+            continue
+        common_docs = sorted(set(base_map.keys()) & set(doc_map.keys()))
+        if not common_docs:
+            continue
+        n_common = len(common_docs)
+        b_edits = [base_map[d]["char_edits"] for d in common_docs]
+        b_gt = [base_map[d]["gt_chars"] for d in common_docs]
+        o_edits = [doc_map[d]["char_edits"] for d in common_docs]
+        o_gt = [doc_map[d]["gt_chars"] for d in common_docs]
+
+        obs_delta_cer = (sum(o_edits) / max(sum(o_gt), 1)) - (sum(b_edits) / max(sum(b_gt), 1))
+        cer_diffs: list[float] = []
+        for _ in range(n_resamples):
+            idxs = [rng.randrange(n_common) for _ in range(n_common)]
+            c_o = sum(o_edits[i] for i in idxs) / max(sum(o_gt[i] for i in idxs), 1)
+            c_b = sum(b_edits[i] for i in idxs) / max(sum(b_gt[i] for i in idxs), 1)
+            cer_diffs.append(c_o - c_b)
+        cer_diffs.sort()
+        cer_lo = _quantile_sorted(cer_diffs, alpha_lo)
+        cer_hi = _quantile_sorted(cer_diffs, alpha_hi)
+
+        common_tbl_docs = [
+            d for d in common_docs if base_map[d]["teds"] is not None and doc_map[d]["teds"] is not None
+        ]
+        paired_teds: dict[str, Any] | None = None
+        if common_tbl_docs:
+            m_common = len(common_tbl_docs)
+            b_teds = [float(base_map[d]["teds"]) for d in common_tbl_docs]
+            o_teds = [float(doc_map[d]["teds"]) for d in common_tbl_docs]
+            obs_delta_teds = (sum(o_teds) / m_common) - (sum(b_teds) / m_common)
+            teds_diffs: list[float] = []
+            for _ in range(n_resamples):
+                idxs = [rng.randrange(m_common) for _ in range(m_common)]
+                t_o = sum(o_teds[i] for i in idxs) / m_common
+                t_b = sum(b_teds[i] for i in idxs) / m_common
+                teds_diffs.append(t_o - t_b)
+            teds_diffs.sort()
+            teds_lo = _quantile_sorted(teds_diffs, alpha_lo)
+            teds_hi = _quantile_sorted(teds_diffs, alpha_hi)
+            paired_teds = {
+                "n_paired_table_pages": m_common,
+                "delta": round(obs_delta_teds, 6),
+                "ci_low": round(teds_lo, 6),
+                "ci_high": round(teds_hi, 6),
+                "p_value": round(_two_sided_bootstrap_p(teds_diffs), 6),
+                "significant": not (teds_lo <= 0.0 <= teds_hi),
+            }
+
+        per_model_stats[name]["paired_vs_baseline"] = {
+            "baseline_model": chosen_baseline,
+            "n_paired_pages": n_common,
+            "cer": {
+                "delta": round(obs_delta_cer, 6),
+                "ci_low": round(cer_lo, 6),
+                "ci_high": round(cer_hi, 6),
+                "p_value": round(_two_sided_bootstrap_p(cer_diffs), 6),
+                "significant": not (cer_lo <= 0.0 <= cer_hi),
+            },
+            "teds": paired_teds,
+        }
+
+    return {
+        "method": "paired_bootstrap",
+        "n_resamples": n_resamples,
+        "ci_level": ci_level,
+        "seed": seed,
+        "baseline_model": chosen_baseline,
+        "models": per_model_stats,
+    }

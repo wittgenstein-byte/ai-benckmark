@@ -1219,6 +1219,103 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
         self.assertTrue(all(not c[0] in "\u0e31\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c" for c in chunks))
         self.assertEqual("".join(chunks), "เจ้าหน้าที่เที่ยงธรรม")
 
+    def test_paired_bootstrap_ci_cer_and_teds(self) -> None:
+        from dataclasses import asdict
+        from llm_benchmark.monitor import diagnose_bottleneck, summarize_system_samples
+        from ocr_benchmark.metrics import compute_paired_bootstrap_ci
+        from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
+
+        recs_best: list[dict[str, object]] = []
+        recs_tie: list[dict[str, object]] = []
+        recs_worse: list[dict[str, object]] = []
+        for i in range(30):
+            doc_id = f"doc_{i:03d}"
+            gt_chars = 100
+            recs_best.append({
+                "doc_id": doc_id,
+                "metrics": {
+                    "doc_id": doc_id,
+                    "char_edits": 2 + (i % 2),
+                    "gt_chars": gt_chars,
+                    "teds": 0.90 if i % 2 == 0 else None,
+                },
+            })
+            recs_tie.append({
+                "doc_id": doc_id,
+                "metrics": {
+                    "doc_id": doc_id,
+                    "char_edits": 2 + (i % 2),
+                    "gt_chars": gt_chars,
+                    "teds": 0.90 if i % 2 == 0 else None,
+                },
+            })
+            recs_worse.append({
+                "doc_id": doc_id,
+                "metrics": {
+                    "doc_id": doc_id,
+                    "char_edits": 15 + (i % 3),
+                    "gt_chars": gt_chars,
+                    "teds": 0.55 if i % 2 == 0 else None,
+                },
+            })
+
+        ci_res = compute_paired_bootstrap_ci(
+            {"best-model": recs_best, "tie-model": recs_tie, "worse-model": recs_worse},
+            baseline_model="best-model",
+            n_resamples=500,
+            seed=42,
+        )
+        self.assertEqual(ci_res["baseline_model"], "best-model")
+        best_cer = ci_res["models"]["best-model"]["cer"]
+        self.assertLessEqual(best_cer["ci_low"], best_cer["estimate"])
+        self.assertLessEqual(best_cer["estimate"], best_cer["ci_high"])
+        best_teds = ci_res["models"]["best-model"]["teds"]
+        self.assertIsNotNone(best_teds)
+        self.assertAlmostEqual(best_teds["mean"], 0.90, places=5)
+
+        worse_paired = ci_res["models"]["worse-model"]["paired_vs_baseline"]
+        self.assertTrue(worse_paired["cer"]["significant"])
+        self.assertGreater(worse_paired["cer"]["ci_low"], 0.0)
+        self.assertLess(worse_paired["cer"]["p_value"], 0.01)
+        self.assertTrue(worse_paired["teds"]["significant"])
+        self.assertLess(worse_paired["teds"]["ci_high"], 0.0)
+
+        tie_paired = ci_res["models"]["tie-model"]["paired_vs_baseline"]
+        self.assertFalse(tie_paired["cer"]["significant"])
+        self.assertFalse(tie_paired["teds"]["significant"])
+
+        # Verify save_leaderboard_and_report picks up predictions.jsonl and emits CI table
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_ci"
+            for name, recs in (("best-model", recs_best), ("worse-model", recs_worse)):
+                m_dir = run_dir / "models" / name
+                m_dir.mkdir(parents=True, exist_ok=True)
+                (m_dir / "predictions.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8"
+                )
+            sys_sum = summarize_system_samples([])
+            bneck = diagnose_bottleneck(sys_sum)
+            m_best = OCRModelSpec(name="best-model", display_name="Best", engine_type="mock")
+            m_worse = OCRModelSpec(name="worse-model", display_name="Worse", engine_type="mock")
+            agg_best = aggregate_model_metrics([evaluate_page("d", "c", "ก" * 100, "ก" * 98 + "ขข", 10.0)[0]], 1.0)
+            agg_worse = aggregate_model_metrics([evaluate_page("d", "c", "ก" * 100, "ก" * 85 + "ข" * 15, 10.0)[0]], 1.0)
+            written = save_leaderboard_and_report(
+                run_dir=run_dir,
+                run_id="run_ci",
+                bench_config=OCRBenchmarkConfig(),
+                manifest={"dataset_id": "ds", "sample_size": 30, "total_human_verified_found": 30},
+                model_results=[
+                    build_model_result_payload(m_best, agg_best, sys_sum, bneck, {}, run_dir, run_dir),
+                    build_model_result_payload(m_worse, agg_worse, sys_sum, bneck, {}, run_dir, run_dir),
+                ],
+            )
+            lb = json.loads(written["leaderboard_json"].read_text(encoding="utf-8"))
+            self.assertIn("bootstrap_ci", lb)
+            self.assertEqual(lb["bootstrap_ci"]["baseline_model"], "best-model")
+            report_md = written["report_md"].read_text(encoding="utf-8")
+            self.assertIn("Paired Bootstrap 95% CI", report_md)
+            self.assertIn("ΔCER vs #1", report_md)
+
 
 if __name__ == "__main__":
     unittest.main()

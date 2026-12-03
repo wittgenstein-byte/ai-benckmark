@@ -11,7 +11,7 @@
 - **Runtime Container หลัก**:
   - `ocr-vllm-spark:latest`: `vLLM 0.32.0`, `transformers 5.19.0`, `huggingface_hub 1.33.0`, CUDA 13.0 (สำหรับกลุ่มโมเดล VLM / OpenThai OCR MD)
   - `ocr-pipelines-spark:latest`: Python venv (`system-site-packages`) สำหรับ Tesseract 5, AksonOCR-Lite, Docling + EasyOCR และ PaddleOCR PP-OCRv5 Thai
-- **การอุ่นเครื่องและ Timeout**: `warmup_pages: 2` หน้า (ไม่รวมในสถิติ), `request_timeout_s: 300.0` วินาที/หน้า
+- **การอุ่นเครื่องและ Timeout**: `warmup_pages: 2` หน้า (ไม่รวมในสถิติ), `request_timeout_s: 300.0` วินาที/หน้า (หากเกินเวลาหรือเกิด error จะบันทึกเป็น `success = False` แต่หากตอบกลับมาก่อน timeout แม้ข้อความจะว่างหรือ JSON ถูกตัดท้ายจาก `max_tokens` จะยังถือเป็น `success = True`)
 
 ---
 
@@ -38,9 +38,9 @@
 | 2 | `akson-ocr-lite` | **Lightweight Thai ONNX OCR** — โมเดลขนาดเล็กเฉพาะภาษาไทย รันบน ONNXRuntime | Python/CLI (`aksonocr`) ONNX | `4` | - | `Remtir/AksonOCR-Lite` |
 | 3 | `openthai-ocr-md-2.0` | **Document Parser VLM (0.63B)** — Fine-tune จาก Nemotron Parse สำหรับเอกสารไทย-อังกฤษ แปลงเป็น Markdown + HTML Table + BBox | `vLLM` (BF16) | `8` | `16384` / `8192` | `rev: v2.0.0`, `gpu_util: 0.25`, `max_num_seqs: 16`, `rep_penalty: 1.1`, `top_k: 1` |
 | 4 | `openthai-ocr-md-2.1` | **Document Parser VLM (0.63B v2.1)** — รุ่นอัปเกรดของ OpenThai OCR Markdown รองรับตารางซับซ้อนและภาพถ่ายเอกสาร | `vLLM` (BF16) | `8` | `16384` / `8192` | `iapp/OpenThai2.1-OCR-Markdown-20261118`, `gpu_util: 0.25`, `max_num_seqs: 16` |
-| 5 | `typhoon-ocr-2` | **Thai Layout & Document VLM (2B)** — เชี่ยวชาญการแยก Layout 13 ประเภท (header, title, table, formula, footer ฯลฯ) พร้อมพิกัด BBox | `vLLM` (BF16) | `8` | `40960` / `16384` | `gpu_util: 0.35`, `--enforce-eager`, `enable_thinking: false` |
+| 5 | `typhoon-ocr-2` | **Thai Layout & Document VLM (2B)** — เชี่ยวชาญการแยก Layout 13 ประเภท (header, title, table, formula, footer ฯลฯ) พร้อมพิกัด BBox | `vLLM` (BF16) | `4` | `40960` / `16384` | `gpu_util: 0.45`, `--mm-processor-kwargs '{"min_pixels": 2048, "max_pixels": 16777216}'`, `rep_penalty: 1.05`, `--enforce-eager`, `enable_thinking: false` |
 | 6 | `qwen36-35b-a3b-vlm` | **General Frontier MoE VLM (35B-A3B)** — โมเดลวิชันอเนกประสงค์ขนาดใหญ่ ความเข้าใจบริบทและตารางสูง | `vLLM` (BF16) | `6` | `16384` / `8192` | `gpu_util: 0.85` (auto-clamp ตาม RAM), `max_num_seqs: 16`, `min_free_mem: 76 GB` |
-| 7 | `docling-easyocr` | **Layout Pipeline + EasyOCR (`th+en`)** — ใช้ Docling `DocumentConverter` จัดโครงสร้างเอกสารและส่งออกเป็น Markdown | Python (`docling` + `easyocr`) | `2` | - | `use_gpu: true` (เปิด GPU อัตโนมัติเมื่อ `torch.cuda.is_available()`) |
+| 7 | `docling-easyocr` | **Layout Pipeline + EasyOCR (`th+en`)** — ใช้ Docling `DocumentConverter` จัดโครงสร้างเอกสารและส่งออกเป็น Markdown | Python (`docling` + `easyocr`) | `1` | - | `use_gpu: true` (เปิด GPU อัตโนมัติเมื่อ `torch.cuda.is_available()`), serialize ด้วย `RLock` ป้องกัน PyTorch mega-cache/pipeline race |
 | 8 | `paddleocr-ppocrv5-thai` | **Modern 2-Stage Pipeline OCR** — แยก Detector (`PP-OCRv5_server_det`) + Thai Recognizer (`th_PP-OCRv5_mobile_rec`) | ONNXRuntime CPU (`4 threads`) | `4` | - | ปิด orientation/unwarping (`False`), เรียง BBox ตาม Reading Order |
 | 9 | `openthai2.0-qwen3.8-27b` | **Thai-Adapted Large VLM (27B)** — โมเดลวิชันขนาดใหญ่ที่ปรับจูนภาษาไทยและเอกสารเฉพาะทาง | `vLLM` (BF16) | `1` | `16384` / `8192` | `gpu_util: 0.65`, `max_num_seqs: 1`, `max_batched_tokens: 2048`, `rep_penalty: 1.05`, `--enforce-eager`, `min_free_mem: 60 GB` |
 
@@ -62,7 +62,7 @@
      `</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>`
    - ใช้ `repetition_penalty: 1.1`, `top_k: 1`, `skip_special_tokens: false` เพื่อให้ได้ทั้งข้อความ Markdown, ตาราง HTML และพิกัด `<x_...><y_...><class_...>`
 3. **กลุ่ม General / Thai VLMs (`vllm_vision`)**:
-   - **Typhoon OCR 2**: ใช้ User Prompt ให้สกัด Layout เป็น JSON (`bbox`, `category` ใน 13 หมวดหมู่, และ `text`; ถ้าเป็น `figure` ให้ `text` เป็นสตริงว่าง) พร้อมปิด thinking (`enable_thinking: false`)
+   - **Typhoon OCR 2**: ใช้ User Prompt ฉบับเต็มของ `typhoon-ai/typhoon-ocr2-2b` ให้สกัด Layout เป็น JSON object เดียว (`bbox`, `category` ใน 13 หมวดหมู่, `text`: `figure` เป็น `""`, `formula` เป็น LaTeX, `table` เป็น HTML, อื่นๆ เป็น Markdown, คงข้อความเดิมตามลำดับการอ่านจริง) พร้อม `repetition_penalty: 1.05`, `--mm-processor-kwargs` (`2048`–`16777216` px) และปิด thinking (`enable_thinking: false`)
    - **Qwen3.6-35B-A3B & OpenThai 2.0 Qwen3.8-27B**: ใช้ System/User Prompt แบบ **Strict Verbatim OCR** กำชับให้อ่านทุกคำ ตัวเลข เครื่องหมายวรรคตอน และเซลล์ในตารางตามลำดับการอ่านจริง โดยห้ามสรุป แปล หรือละข้อความ พร้อมปิด thinking (`enable_thinking: false`)
 
 ---
@@ -74,8 +74,8 @@
 ### 5.1 Adapter Post-processing (ต่อโมเดล)
 - **Tesseract 5 & PaddleOCR**: ดึงกล่องข้อความระดับคำ/บรรทัดมาจัดเรียงลำดับการอ่านใหม่จาก **บน-ลง-ล่าง** และ **ซ้าย-ไป-ขวา** (`sort_ocr_boxes_reading_order` / `join_reading_order_lines`) โดยจัดกลุ่มบรรทัดเดียวกันด้วยเกณฑ์ระยะห่างแกน Y ไม่เกิน `max(0.5 * median_box_height, 8.0 px)`
 - **OpenThai OCR MD 2.0 / 2.1**: แยกพิกัด `<x_...><y_...>` และ `<class_...>` ออกจากข้อความสำหรับวาด BBox Overlay และแปลง tag แสดงผลให้สะอาด
-- **Typhoon OCR 2**: หากผลลัพธ์อยู่ในรูป JSON array/dict ของ layout blocks จะดึงฟิลด์ `text` มาต่อเรียงกันและเก็บ `bbox`/`polygon` ไว้แสดงผลบนภาพ
-- **VLM Streaming**: ตัด reasoning block `<think>...</think>` และ outer code fence (` ```...``` `) ออก
+- **Typhoon OCR 2**: แยกฟิลด์ `text` จาก JSON layout blocks ด้วย [`_salvage_typhoon_json_items`](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/engines.py#L181-L243) (กู้ข้อความจาก object ที่สมบูรณ์และ object สุดท้ายที่ขาดเมื่อชน `max_tokens` พร้อมตัด block ที่วนซ้ำออกอัตโนมัติ) เก็บพิกัดแบบ `norm_1000` (`0–1000`) และรองรับการ clean ซ้ำเมื่อรัน `--re-evaluate`
+- **VLM Streaming**: ตัด reasoning block `<think>...</think>` และ outer code fence (` ```...``` `) ออก (กรณีคืนข้อความว่างหรือมีเฉพาะ `figure`/tag ที่ถูก strip จนหมดจะถือเป็น `success = True` โดย `pred_norm = ""`)
 
 ### 5.2 Canonical Normalization ก่อนคิดคะแนน (Track 1)
 1. **ล้าง Non-text Artifacts**: ลบ tag แทนสัญลักษณ์ที่ไม่ใช่ข้อความ เช่น `[SIGNED]`, `[QRCODE]`, `[ตราครุฑ]`, `[ลายเซ็น]`, `<signature>`, รูป Markdown `![]()`, เส้นจุดไข่ปลาเติมคำ (`...`, `…`) และขีด/ยัติภังค์ซ้ำ (`-`, `—`)
@@ -109,6 +109,22 @@
 - **Per-page Latency (รายงานเฉพาะ `p95`)**: `latency_p95_ms` / `latency_p95_s` ต่อหน้า และ `ttft_p95_ms` (Time-to-First-Token สำหรับ VLM แบบ streaming)
 - **Throughput**: `pages_per_min`, `pages_per_day`, และ `avg_decode_tps` (tokens/sec)
 - **Resource & Storage**: Peak RAM/VRAM ที่ใช้งานจริง, เวลาโหลด weights (`pull_time_s`), เวลาพร้อมเสิร์ฟ (`load_ready_time_s`), และพื้นที่ดิสก์ที่ลบคืนหลังจบโมเดล (`purged_freed_gb`)
+
+### กติกาตัวหารสำหรับหน้า Timeout/Error, JSON ขาดท้าย และหน้าข้อความว่าง
+อ้างอิงจาก `evaluate_page` และ `aggregate_model_metrics` ใน [metrics.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/metrics.py):
+
+1. **หน้า Timeout / Error (`success = False`)**:
+   - **Track 1 (`Micro CER`, `Thai WER`, `Char Acc`, `Word F1`)**: **นับรวมในตัวหารทั้งหมด (`pages`)** โดยบังคับ `pred_norm = ""` ทำให้ `char_edits = len(gt_norm)`, `true_deletions = len(gt_norm)`, `word_edits = len(gt_tokens)`, `completeness_ratio = 0.0` (เมื่อ `gt_chars > 0`) และติดธง `recall_warning = True`
+   - **Track 2 (`TEDS` / `Table Parse Validity`)**: หากหน้านั้น GT มีตาราง (`has_gt_table = True`) จะตั้ง `pred_tables = []` ได้ `teds = 0.0` และ **นับเข้าตัวหาร `gt_table_pages`** ส่วน `Table Parse Validity (%)` **ไม่นับ** เข้าตัวหาร `pages_with_pred_tables` (เพราะ `pred_table_count = 0`)
+   - **Speed & Latency**: `latency_p95_ms`, `ttft_p95_ms`, `avg_decode_tps` คำนวณจากเฉพาะหน้าที่สำเร็จ (`succeeded`) ยกเว้นกรณีล้มเหลวทุกหน้าจึงใช้ `pages`; ส่วน `pages_per_min` / `pages_per_day` ใช้ `len(succeeded) / total_inference_s` (ตัวเศษนับเฉพาะหน้าที่สำเร็จ แต่ตัวหารรวมเวลาจริงที่เสียไปกับหน้า timeout ด้วย)
+2. **หน้า JSON ขาด / ตัดท้าย (เช่น ชน `max_tokens`)**:
+   - หากตอบกลับมาก่อน timeout ถือเป็น `success = True` และเข้าตัวหารทุกตัวเหมือนหน้าปกติ โดยข้อความส่วนที่หายไปหลังจุดตัดจะถูกนับเป็น `true_deletions` และลด `completeness_ratio` ลง
+3. **หน้าคืนข้อความว่าง (`pred_raw = ""` หรือถูก strip จน `pred_norm = ""`)**:
+   - ถือเป็น `success = True` (ถ้าไม่ error/timeout) จึง **นับเข้าตัวหารทั้ง Track 1, Track 2, `latency_p95_ms` และตัวเศษของ `pages_per_min`** (ถ้า `gt_chars > 0` จะได้ `cer = 100%` / `completeness = 0.0`; ถ้า `gt_chars == 0` จะได้ `cer = 0%`, `completeness = 1.0`)
+
+### การแสดงผล Visual Diff และ Document Overlay
+- **Diff PNG / HTML** ([visualizer.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/visualizer.py)): ใช้ฟอนต์ที่รองรับทั้งไทยและอังกฤษ (`Loma.otf` / `Waree.ttf` / `Garuda.ttf`) เป็นลำดับแรก และแบ่งท่อนข้อความตามคลัสเตอร์อักขระเพื่อไม่ให้ตัดผ่ากลางสระหรือวรรณยุกต์ไทย
+- **Document Bounding-Box Overlay** ([bbox_overlay.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/bbox_overlay.py)): ใช้พิกัดจริงจากโมเดล (กรณีโมเดลคืน `pred_boxes`) หรือใช้ OpenCV ตรวจจับก้อนหมึกบนเอกสารเป็นตัวสำรองสำหรับโมเดลที่ไม่คืนพิกัด (หมายเหตุ: หน้าตารางที่มีเส้นขอบเชื่อมต่อทั้งหน้าอาจถูกกรองเป็นก้อนใหญ่ก้อนเดียวได้)
 
 ---
 
