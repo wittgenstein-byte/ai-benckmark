@@ -200,13 +200,15 @@ models:
     purge_after_run: true
 
   - name: "paddleocr-ppocrv5-thai"
-    display_name: "PaddleOCR PP-OCRv5 Thai"
+    display_name: "PaddleOCR PP-StructureV3 + PP-TableMagic (PP-OCRv5 Thai)"
     engine_type: "paddleocr_v5_thai"
     hf_repo_id: ""
     revision: "main"
     container_group: "ocr-pipelines"
     concurrency: 4
     engine_options:
+      pipeline: "pp_structurev3"
+      use_table_recognition: true
       det_model: "PP-OCRv5_server_det"
       rec_model: "th_PP-OCRv5_mobile_rec"
       alt_devocr_det_model: "PP-OCRv6_tiny_det"

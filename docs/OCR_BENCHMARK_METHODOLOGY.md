@@ -41,7 +41,7 @@
 | 5 | `typhoon-ocr-2` | **Thai Layout & Document VLM (2B)** — เชี่ยวชาญการแยก Layout 13 ประเภท (header, title, table, formula, footer ฯลฯ) พร้อมพิกัด BBox | `vLLM` (BF16) | `4` | `40960` / `16384` | `gpu_util: 0.45`, `--mm-processor-kwargs '{"min_pixels": 2048, "max_pixels": 16777216}'`, `rep_penalty: 1.05`, `--enforce-eager`, `enable_thinking: false` |
 | 6 | `qwen36-35b-a3b-vlm` | **General Frontier MoE VLM (35B-A3B)** — โมเดลวิชันอเนกประสงค์ขนาดใหญ่ ความเข้าใจบริบทและตารางสูง | `vLLM` (BF16) | `6` | `16384` / `8192` | `gpu_util: 0.85` (auto-clamp ตาม RAM), `max_num_seqs: 16`, `min_free_mem: 76 GB` |
 | 7 | `docling-easyocr` | **Layout Pipeline + EasyOCR (`th+en`)** — ใช้ Docling `DocumentConverter` จัดโครงสร้างเอกสารและส่งออกเป็น Markdown | Python (`docling` + `easyocr`) | `1` | - | `use_gpu: true` (เปิด GPU อัตโนมัติเมื่อ `torch.cuda.is_available()`), serialize ด้วย `RLock` ป้องกัน PyTorch mega-cache/pipeline race |
-| 8 | `paddleocr-ppocrv5-thai` | **Modern 2-Stage Pipeline OCR** — แยก Detector (`PP-OCRv5_server_det`) + Thai Recognizer (`th_PP-OCRv5_mobile_rec`) | ONNXRuntime CPU (`4 threads`) | `4` | - | ปิด orientation/unwarping (`False`), เรียง BBox ตาม Reading Order |
+| 8 | `paddleocr-ppocrv5-thai` | **PP-StructureV3 + PP-TableMagic (`PP-OCRv5 Thai`)** — แยก Layout + General Table Recognition v2 (`HTML Table`) คู่กับ `PP-OCRv5_server_det` + `th_PP-OCRv5_mobile_rec` | PaddleOCR 3.x (ONNX/Paddle) | `4` | - | `pipeline: pp_structurev3`, `use_table_recognition: true`, ปิด orientation/unwarping |
 | 9 | `openthai2.0-qwen3.8-27b` | **Thai-Adapted Large VLM (27B)** — โมเดลวิชันขนาดใหญ่ที่ปรับจูนภาษาไทยและเอกสารเฉพาะทาง | `vLLM` (BF16) | `1` | `16384` / `8192` | `gpu_util: 0.65`, `max_num_seqs: 1`, `max_batched_tokens: 2048`, `rep_penalty: 1.05`, `--enforce-eager`, `min_free_mem: 60 GB` |
 
 > **หมายเหตุ**: ทุกโมเดลที่ใช้ VLM/LLM ตั้งค่า `temperature: 0.0` (Deterministic greedy decoding) และ `--limit-mm-per-prompt '{"image": 1}'`
@@ -56,7 +56,7 @@
    - **Tesseract 5**: ส่งไฟล์ภาพ PNG เข้า `tesseract <image> stdout -l tha+eng --oem 1 --psm 3 tsv` โดยตรง
    - **AksonOCR-Lite**: ส่ง path ภาพเข้า `aksonocr.ocr(image_path)` (หรือ CLI fallback)
    - **Docling + EasyOCR**: ส่งภาพเข้า `DocumentConverter` ของ Docling โดยกำหนด `PdfPipelineOptions` / `ImageFormatOption` ให้เปิด `do_ocr = True` ด้วย `EasyOcrOptions(lang=["th", "en"])`
-   - **PaddleOCR PP-OCRv5 Thai**: รันผ่าน `PaddleOCR` ด้วย `ONNXRuntime` (`CPUExecutionProvider`, `graph_optimization_level: 99`, `intra_op_num_threads: 4`), ปิดโมดูลหมุน/ดัดภาพ (`use_doc_orientation_classify=False`, `use_doc_unwarping=False`, `use_textline_orientation=False`)
+   - **PaddleOCR PP-StructureV3 + PP-TableMagic (PP-OCRv5 Thai)**: รันผ่าน `PPStructureV3` (รองรับโหมด `table_v2` / `TableRecognitionPipelineV2` ด้วย) โดยเปิด `use_table_recognition=True` เพื่อสกัดตารางเป็น HTML คู่กับ `PP-OCRv5_server_det` และ `th_PP-OCRv5_mobile_rec` (เลือกใช้ Paddle native หากติดตั้งไว้ หรือ ONNXRuntime `CPUExecutionProvider` 4 threads อัตโนมัติ), ปิดโมดูลหมุน/ดัดภาพ/สูตร/ตราประทับ (`False`)
 2. **กลุ่ม OpenThai OCR Markdown 2.0 & 2.1 (`openthai_md`)**:
    - แปลงภาพเป็น Base64 Data URL และส่ง Prompt มาตรฐานของสถาปัตยกรรม Nemotron-Parse:
      `</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>`
@@ -72,7 +72,8 @@
 เพื่อให้การเทียบความแม่นยำระหว่างโมเดลที่ตอบเป็น **Plain Text**, **Markdown**, **HTML Table**, **LaTeX Table**, หรือ **JSON Layout** มีมาตรฐานเดียวกัน ระบบประมวลผล 2 ขั้นตอนดังนี้ ([engines.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/engines.py) และ [normalize.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/normalize.py)):
 
 ### 5.1 Adapter Post-processing (ต่อโมเดล)
-- **Tesseract 5 & PaddleOCR**: ดึงกล่องข้อความระดับคำ/บรรทัดมาจัดเรียงลำดับการอ่านใหม่จาก **บน-ลง-ล่าง** และ **ซ้าย-ไป-ขวา** (`sort_ocr_boxes_reading_order` / `join_reading_order_lines`) โดยจัดกลุ่มบรรทัดเดียวกันด้วยเกณฑ์ระยะห่างแกน Y ไม่เกิน `max(0.5 * median_box_height, 8.0 px)`
+- **Tesseract 5**: ดึงกล่องข้อความระดับคำมาจัดเรียงลำดับการอ่านใหม่จาก **บน-ลง-ล่าง** และ **ซ้าย-ไป-ขวา** (`sort_ocr_boxes_reading_order` / `join_reading_order_lines`) โดยจัดกลุ่มบรรทัดเดียวกันด้วยเกณฑ์ระยะห่างแกน Y ไม่เกิน `max(0.5 * median_box_height, 8.0 px)`
+- **PaddleOCR PP-StructureV3 / PP-TableMagic**: ดึงผล Markdown ที่มีตาราง `<table>...</table>` จาก `res.markdown["markdown_texts"]` (หรือผสานข้อความนอกตารางกับ `table_res_list[*]["pred_html"]` ในโหมด `table_v2`) สำหรับ Track 2 TEDS พร้อมดึงกล่อง `overall_ocr_res` จัดเรียง reading order เพื่อใช้วาด BBox Overlay
 - **OpenThai OCR MD 2.0 / 2.1**: แยกพิกัด `<x_...><y_...>` และ `<class_...>` ออกจากข้อความสำหรับวาด BBox Overlay และแปลง tag แสดงผลให้สะอาด
 - **Typhoon OCR 2**: แยกฟิลด์ `text` จาก JSON layout blocks ด้วย [`_salvage_typhoon_json_items`](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/engines.py#L181-L243) (กู้ข้อความจาก object ที่สมบูรณ์และ object สุดท้ายที่ขาดเมื่อชน `max_tokens` พร้อมตัด block ที่วนซ้ำออกอัตโนมัติ) เก็บพิกัดแบบ `norm_1000` (`0–1000`) และรองรับการ clean ซ้ำเมื่อรัน `--re-evaluate`
 - **VLM Streaming**: ตัด reasoning block `<think>...</think>` และ outer code fence (` ```...``` `) ออก (กรณีคืนข้อความว่างหรือมีเฉพาะ `figure`/tag ที่ถูก strip จนหมดจะถือเป็น `success = True` โดย `pred_norm = ""`)

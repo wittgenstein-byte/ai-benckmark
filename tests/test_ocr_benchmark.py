@@ -1323,6 +1323,125 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertIn("Paired Bootstrap 95% CI", report_md)
             self.assertIn("ΔCER vs #1", report_md)
 
+    def test_paddle_pp_structurev3_and_tablemagic_v2_html_teds_pipeline(self) -> None:
+        import types
+        from ocr_benchmark.engines import PaddleOCRV5ThaiEngine
+
+        root = Path(__file__).resolve().parent.parent
+        for cfg_name in ("ocr_models.yaml", "ocr_models.json"):
+            _, models = load_ocr_config(root / "configs" / cfg_name)
+            p_spec = models["paddleocr-ppocrv5-thai"]
+            self.assertEqual(p_spec.engine_options.get("pipeline"), "pp_structurev3")
+            self.assertIs(p_spec.engine_options.get("use_table_recognition"), True)
+
+        yaml_text = (root / "configs" / "ocr_models.yaml").read_text(encoding="utf-8")
+        p_yaml = yaml_text.split('name: "paddleocr-ppocrv5-thai"', 1)[1].split("- name:", 1)[0]
+        self.assertIn('pipeline: "pp_structurev3"', p_yaml)
+        self.assertIn("use_table_recognition: true", p_yaml)
+
+        html_tbl = "<table><tr><td>รายการ</td><td>จำนวนเงิน</td></tr><tr><td>ค่าวัสดุ</td><td>1,500</td></tr></table>"
+
+        class _FakePPStructureV3:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def predict(self, input: str) -> list[object]:  # noqa: A002
+                return [
+                    types.SimpleNamespace(
+                        markdown={"markdown_texts": f"หัวข้อเอกสาร\n\n{html_tbl}"},
+                        json={
+                            "res": {
+                                "overall_ocr_res": {
+                                    "rec_texts": ["หัวข้อเอกสาร", "รายการ", "จำนวนเงิน", "ค่าวัสดุ", "1,500"],
+                                    "rec_scores": [0.99] * 5,
+                                    "rec_polys": [[[10, 10 + i * 30], [120, 10 + i * 30], [120, 30 + i * 30], [10, 30 + i * 30]] for i in range(5)],
+                                }
+                            }
+                        },
+                    )
+                ]
+
+        class _FakeTableV2:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def predict(self, input: str) -> list[object]:  # noqa: A002
+                return [
+                    types.SimpleNamespace(
+                        json={
+                            "res": {
+                                "overall_ocr_res": {
+                                    "rec_texts": ["หัวข้อตาราง", "ก", "ข"],
+                                    "rec_scores": [0.98, 0.97, 0.96],
+                                    "rec_polys": [
+                                        [[10, 10], [200, 10], [200, 30], [10, 30]],
+                                        [[20, 120], [80, 120], [80, 140], [20, 140]],
+                                        [[100, 120], [160, 120], [160, 140], [100, 140]],
+                                    ],
+                                },
+                                "table_res_list": [
+                                    {
+                                        "bbox": [10, 100, 500, 300],
+                                        "pred_html": "<table><tr><td>ก</td><td>ข</td></tr></table>",
+                                    }
+                                ],
+                            }
+                        }
+                    )
+                ]
+
+        class _FakePlainPaddle:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def predict(self, input: str) -> list[object]:  # noqa: A002
+                return []
+
+        fake_paddleocr = types.ModuleType("paddleocr")
+        fake_paddleocr.PPStructureV3 = _FakePPStructureV3  # type: ignore[attr-defined]
+        fake_paddleocr.TableRecognitionPipelineV2 = _FakeTableV2  # type: ignore[attr-defined]
+        fake_paddleocr.PaddleOCR = _FakePlainPaddle  # type: ignore[attr-defined]
+
+        with patch.dict(sys.modules, {"paddleocr": fake_paddleocr}):
+            spec_v3 = OCRModelSpec(
+                name="paddleocr-ppocrv5-thai",
+                display_name="Paddle PP-StructureV3",
+                engine_type="paddleocr_v5_thai",
+                engine_options={"pipeline": "pp_structurev3", "use_table_recognition": True},
+            )
+            pred_v3 = asyncio.run(PaddleOCRV5ThaiEngine(spec_v3).predict_page(Path("p.png"), spec_v3, 10.0))
+            self.assertTrue(pred_v3.success, msg=pred_v3.error or "")
+            self.assertIn("<table>", pred_v3.text)
+            self.assertEqual(len(pred_v3.boxes), 5)
+
+            gt_v3 = f"หัวข้อเอกสาร\n\n{html_tbl}"
+            pm_v3, _, _, _ = evaluate_page("doc_p3", "budget", gt_v3, pred_v3.text, 50.0, gt_table_raw=html_tbl)
+            self.assertEqual(pm_v3.pred_table_count, 1)
+            self.assertIs(pm_v3.pred_table_valid, True)
+            self.assertAlmostEqual(float(pm_v3.teds or 0.0), 1.0, places=5)
+            self.assertAlmostEqual(pm_v3.cer, 0.0, places=5)
+
+            spec_tv2 = OCRModelSpec(
+                name="paddleocr-ppocrv5-thai",
+                display_name="Paddle TableMagic v2",
+                engine_type="paddleocr_v5_thai",
+                engine_options={"pipeline": "table_v2", "use_table_recognition": True},
+            )
+            pred_tv2 = asyncio.run(PaddleOCRV5ThaiEngine(spec_tv2).predict_page(Path("p.png"), spec_tv2, 10.0))
+            self.assertTrue(pred_tv2.success, msg=pred_tv2.error or "")
+            self.assertTrue(pred_tv2.text.startswith("หัวข้อตาราง"))
+            self.assertEqual(pred_tv2.text.count("ก"), 1)
+            pm_tv2, _, _, _ = evaluate_page(
+                "doc_tv2",
+                "budget",
+                "หัวข้อตาราง\n<table><tr><td>ก</td><td>ข</td></tr></table>",
+                pred_tv2.text,
+                50.0,
+                gt_table_raw="<table><tr><td>ก</td><td>ข</td></tr></table>",
+            )
+            self.assertEqual(pm_tv2.pred_table_count, 1)
+            self.assertAlmostEqual(float(pm_tv2.teds or 0.0), 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import inspect
 import json
 import mimetypes
 import os
@@ -951,13 +952,318 @@ class DoclingEasyOCREngine(OCREngineAdapter):
             )
 
 
+def _filter_callable_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter keyword args to those accepted by `callable_obj` when `**kwargs` is absent."""
+    try:
+        sig = inspect.signature(callable_obj)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def _extract_ocr_dict_boxes(ocr_dict: dict[str, Any], category: str = "line") -> list[dict[str, Any]]:
+    """Extract normalized pixel-space boxes from a PaddleOCR 3.x OCR result dictionary."""
+    if not isinstance(ocr_dict, dict):
+        return []
+    texts = ocr_dict.get("rec_texts") or []
+    scores = ocr_dict.get("rec_scores") or []
+    polys = ocr_dict.get("rec_polys")
+    if polys is None or len(polys) == 0:
+        polys = ocr_dict.get("dt_polys") or []
+
+    boxes: list[dict[str, Any]] = []
+    for idx, text in enumerate(texts):
+        t = str(text or "").strip()
+        if not t or idx >= len(polys):
+            continue
+        raw_poly = polys[idx]
+        try:
+            poly_list = [[float(pt[0]), float(pt[1])] for pt in raw_poly]
+        except Exception:
+            continue
+        if not poly_list:
+            continue
+        xs = [pt[0] for pt in poly_list]
+        ys = [pt[1] for pt in poly_list]
+        score = float(scores[idx]) if idx < len(scores) and scores[idx] is not None else None
+        boxes.append(
+            {
+                "text": t,
+                "score": score,
+                "polygon": poly_list,
+                "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                "coord_mode": "pixel",
+                "category": category,
+            }
+        )
+    return boxes
+
+
+def _group_boxes_into_y_lines(boxes: list[dict[str, Any]], line_tol_ratio: float = 0.5) -> list[tuple[float, str]]:
+    """Group pixel boxes into horizontal lines preserving each line's mean vertical center."""
+    if not boxes:
+        return []
+    heights: list[float] = []
+    enriched: list[dict[str, Any]] = []
+    for box in boxes:
+        poly = box.get("polygon") or []
+        bbox = box.get("bbox")
+        if poly:
+            xs = [float(p[0]) for p in poly]
+            ys = [float(p[1]) for p in poly]
+            x_min, y_min, y_max = min(xs), min(ys), max(ys)
+        elif isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+            x_min = float(bbox[0])
+            y_min, y_max = float(bbox[1]), float(bbox[3])
+        else:
+            continue
+        heights.append(max(y_max - y_min, 1.0))
+        enriched.append({**box, "_y_center": (y_min + y_max) / 2.0, "_x_min": x_min})
+
+    if not enriched:
+        return []
+    tol = max((statistics.median(heights) if heights else 20.0) * line_tol_ratio, 8.0)
+    enriched.sort(key=lambda b: (b["_y_center"], b["_x_min"]))
+
+    lines: list[list[dict[str, Any]]] = []
+    line_means: list[float] = []
+    for box in enriched:
+        if not lines or abs(box["_y_center"] - line_means[-1]) > tol:
+            lines.append([box])
+            line_means.append(box["_y_center"])
+        else:
+            lines[-1].append(box)
+            line_means[-1] = sum(b["_y_center"] for b in lines[-1]) / len(lines[-1])
+
+    out: list[tuple[float, str]] = []
+    for mean_y, line in zip(line_means, lines):
+        line.sort(key=lambda b: b["_x_min"])
+        txt = " ".join(str(b.get("text", "")).strip() for b in line if str(b.get("text", "")).strip())
+        if txt:
+            out.append((mean_y, txt))
+    return out
+
+
+def _enrich_sorted_boxes(boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ordered = sort_ocr_boxes_reading_order(boxes)
+    enriched: list[dict[str, Any]] = []
+    for ob in ordered:
+        pts = ob.get("polygon", [])
+        xs = [float(p[0]) for p in pts] if pts else [0.0]
+        ys = [float(p[1]) for p in pts] if pts else [0.0]
+        enriched.append(
+            {
+                "text": ob["text"],
+                "score": ob.get("score"),
+                "polygon": pts,
+                "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                "coord_mode": "pixel",
+                "category": str(ob.get("category", "line")),
+            }
+        )
+    return enriched
+
+
+def _unwrap_paddle_json(res: Any) -> dict[str, Any]:
+    data = getattr(res, "json", res)
+    data = data() if callable(data) else data
+    if not isinstance(data, dict):
+        return {}
+    inner = data.get("res", data)
+    return inner if isinstance(inner, dict) else {}
+
+
+def _parse_plain_paddleocr_results(raw_results: Any) -> tuple[str, list[dict[str, Any]]]:
+    boxes: list[dict[str, Any]] = []
+    for res in raw_results or []:
+        data = _unwrap_paddle_json(res)
+        boxes.extend(_extract_ocr_dict_boxes(data, category="line"))
+    return join_reading_order_lines(boxes), _enrich_sorted_boxes(boxes)
+
+
+def _parse_ppstructure_v3_results(raw_results: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Parse PaddleOCR PP-StructureV3 results into Markdown+HTML tables plus reading-order boxes."""
+    page_texts: list[str] = []
+    all_boxes: list[dict[str, Any]] = []
+
+    for res in raw_results or []:
+        md_raw = getattr(res, "markdown", None)
+        md_raw = md_raw() if callable(md_raw) else md_raw
+        md_text = ""
+        if isinstance(md_raw, dict):
+            md_text = str(md_raw.get("markdown_texts") or md_raw.get("text") or "").strip()
+        elif isinstance(md_raw, str):
+            md_text = md_raw.strip()
+
+        data = _unwrap_paddle_json(res)
+        page_boxes = _extract_ocr_dict_boxes(data.get("overall_ocr_res") or {}, category="line")
+
+        table_htmls: list[str] = []
+        for tbl in data.get("table_res_list") or []:
+            if not isinstance(tbl, dict):
+                continue
+            html_str = str(tbl.get("pred_html") or "").strip()
+            if html_str:
+                table_htmls.append(html_str)
+            if not page_boxes:
+                page_boxes.extend(_extract_ocr_dict_boxes(tbl.get("table_ocr_pred") or {}, category="table"))
+
+        if not page_boxes:
+            for blk in data.get("parsing_res_list") or []:
+                if not isinstance(blk, dict):
+                    continue
+                txt = str(blk.get("block_content") or blk.get("text") or "").strip()
+                bb = blk.get("block_bbox") or blk.get("bbox")
+                if txt and isinstance(bb, (list, tuple)) and len(bb) >= 4:
+                    x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                    page_boxes.append(
+                        {
+                            "text": txt,
+                            "score": None,
+                            "polygon": _bbox_to_polygon(x1, y1, x2, y2),
+                            "bbox": [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)],
+                            "coord_mode": "pixel",
+                            "category": str(blk.get("block_label") or "block"),
+                        }
+                    )
+
+        if table_htmls and "<table" not in md_text.lower():
+            md_text = (md_text + "\n\n" + "\n\n".join(table_htmls)).strip() if md_text else "\n\n".join(table_htmls)
+
+        if not md_text and page_boxes:
+            md_text = join_reading_order_lines(page_boxes)
+
+        if md_text:
+            page_texts.append(md_text)
+        all_boxes.extend(page_boxes)
+
+    return "\n\n".join(page_texts), _enrich_sorted_boxes(all_boxes)
+
+
+def _infer_table_bbox(tbl: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    for key in ("bbox", "table_box", "box"):
+        bb = tbl.get(key)
+        if isinstance(bb, (list, tuple)) and len(bb) >= 4:
+            try:
+                x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+            except (TypeError, ValueError):
+                pass
+    xs: list[float] = []
+    ys: list[float] = []
+    for cell in tbl.get("cell_box_list") or []:
+        if isinstance(cell, (list, tuple)) and len(cell) >= 4 and not isinstance(cell[0], (list, tuple)):
+            try:
+                xs.extend([float(cell[0]), float(cell[2])])
+                ys.extend([float(cell[1]), float(cell[3])])
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(cell, (list, tuple)):
+            for pt in cell:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    try:
+                        xs.append(float(pt[0]))
+                        ys.append(float(pt[1]))
+                    except (TypeError, ValueError):
+                        pass
+    if xs and ys:
+        return min(xs), min(ys), max(xs), max(ys)
+    return None
+
+
+def _parse_table_v2_results(raw_results: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Parse PaddleOCR TableRecognitionPipelineV2 (PP-TableMagic) into text + HTML tables."""
+    page_texts: list[str] = []
+    all_boxes: list[dict[str, Any]] = []
+
+    for res in raw_results or []:
+        data = _unwrap_paddle_json(res)
+        overall_boxes = _extract_ocr_dict_boxes(data.get("overall_ocr_res") or {}, category="line")
+        table_blocks: list[tuple[float, str]] = []
+        table_regions: list[tuple[float, float, float, float]] = []
+
+        for tbl in data.get("table_res_list") or []:
+            if not isinstance(tbl, dict):
+                continue
+            html_str = str(tbl.get("pred_html") or "").strip()
+            t_bbox = _infer_table_bbox(tbl)
+            if t_bbox is not None:
+                table_regions.append(t_bbox)
+            if not overall_boxes:
+                all_boxes.extend(_extract_ocr_dict_boxes(tbl.get("table_ocr_pred") or {}, category="table"))
+            if html_str:
+                y_anchor = ((t_bbox[1] + t_bbox[3]) / 2.0) if t_bbox is not None else float(len(table_blocks)) * 1e6
+                table_blocks.append((y_anchor, html_str))
+
+        if overall_boxes:
+            all_boxes.extend(overall_boxes)
+
+        if not table_blocks:
+            txt = join_reading_order_lines(overall_boxes or all_boxes)
+            if txt:
+                page_texts.append(txt)
+            continue
+
+        non_table_boxes: list[dict[str, Any]] = []
+        for b in overall_boxes:
+            bb = b.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            cx = (float(bb[0]) + float(bb[2])) / 2.0
+            cy = (float(bb[1]) + float(bb[3])) / 2.0
+            inside_table = any(
+                (rx1 - 4.0) <= cx <= (rx2 + 4.0) and (ry1 - 4.0) <= cy <= (ry2 + 4.0)
+                for rx1, ry1, rx2, ry2 in table_regions
+            )
+            if not inside_table:
+                non_table_boxes.append(b)
+
+        ordered_segments = _group_boxes_into_y_lines(non_table_boxes) + table_blocks
+        ordered_segments.sort(key=lambda item: item[0])
+        page_texts.append("\n".join(seg for _, seg in ordered_segments if seg))
+
+    return "\n\n".join(page_texts), _enrich_sorted_boxes(all_boxes)
+
+
 class PaddleOCRV5ThaiEngine(OCREngineAdapter):
-    """Adapter for PaddleOCR PP-OCRv5 Thai (with reading-order polygon sorting)."""
+    """Adapter for PaddleOCR PP-StructureV3 / PP-TableMagic (PP-OCRv5 Thai + HTML Tables)."""
 
     def __init__(self, spec: OCRModelSpec) -> None:
         self._spec = spec
         self._ocr: Any = None
+        self._active_mode: str = "ocr"
         self._init_lock = threading.Lock()
+
+    def _build_runtime_kwargs(self) -> tuple[dict[str, Any], str, str]:
+        opts = self._spec.engine_options
+        det_model = str(opts.get("det_model", "PP-OCRv5_server_det"))
+        rec_model = str(opts.get("rec_model", "th_PP-OCRv5_mobile_rec"))
+        use_gpu = bool(opts.get("use_gpu", False))
+        cpu_threads = int(opts.get("cpu_threads", 4))
+        prefer_engine = str(opts.get("engine", "auto")).lower()
+        has_paddle = importlib.util.find_spec("paddle") is not None
+
+        runtime_kwargs: dict[str, Any] = {}
+        if prefer_engine == "onnxruntime" or (prefer_engine == "auto" and not has_paddle):
+            runtime_kwargs.update(
+                device="cpu",
+                engine="onnxruntime",
+                engine_config={
+                    "onnxruntime": {
+                        "device_type": "cpu",
+                        "providers": ["CPUExecutionProvider"],
+                        "intra_op_num_threads": cpu_threads,
+                        "inter_op_num_threads": 1,
+                        "execution_mode": "sequential",
+                        "graph_optimization_level": 99,
+                    }
+                },
+            )
+        else:
+            runtime_kwargs["device"] = "gpu:0" if use_gpu else "cpu"
+            if not use_gpu:
+                runtime_kwargs["cpu_threads"] = cpu_threads
+        return runtime_kwargs, det_model, rec_model
 
     def _ensure_ocr(self) -> Any:
         if self._ocr is not None:
@@ -965,44 +1271,77 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         with self._init_lock:
             if self._ocr is not None:
                 return self._ocr
-            from paddleocr import PaddleOCR  # type: ignore
+            import paddleocr  # type: ignore
 
             opts = self._spec.engine_options
-            det_model = str(opts.get("det_model", "PP-OCRv5_server_det"))
-            rec_model = str(opts.get("rec_model", "th_PP-OCRv5_mobile_rec"))
-            use_gpu = bool(opts.get("use_gpu", False))
-            cpu_threads = int(opts.get("cpu_threads", 4))
-            prefer_engine = str(opts.get("engine", "auto")).lower()
-            has_paddle = importlib.util.find_spec("paddle") is not None
+            requested_mode = str(opts.get("pipeline", "pp_structurev3")).lower()
+            use_table = bool(opts.get("use_table_recognition", True))
+            if not use_table:
+                requested_mode = "ocr"
 
-            kwargs: dict[str, Any] = {
-                "text_detection_model_name": det_model,
-                "text_recognition_model_name": rec_model,
-                "use_doc_orientation_classify": False,
-                "use_doc_unwarping": False,
-                "use_textline_orientation": False,
-            }
-            if prefer_engine == "onnxruntime" or (prefer_engine == "auto" and not has_paddle):
-                kwargs.update(
-                    device="cpu",
-                    engine="onnxruntime",
-                    engine_config={
-                        "onnxruntime": {
-                            "device_type": "cpu",
-                            "providers": ["CPUExecutionProvider"],
-                            "intra_op_num_threads": cpu_threads,
-                            "inter_op_num_threads": 1,
-                            "execution_mode": "sequential",
-                            "graph_optimization_level": 99,
+            runtime_kwargs, det_model, rec_model = self._build_runtime_kwargs()
+
+            candidates = (
+                ["pp_structurev3", "table_v2", "ocr"]
+                if requested_mode == "pp_structurev3"
+                else (["table_v2", "ocr"] if requested_mode == "table_v2" else ["ocr"])
+            )
+            last_exc: Exception | None = None
+            for mode in candidates:
+                try:
+                    if mode == "pp_structurev3":
+                        cls = getattr(paddleocr, "PPStructureV3", None)
+                        if cls is None:
+                            continue
+                        raw_kwargs: dict[str, Any] = {
+                            "text_detection_model_name": det_model,
+                            "text_recognition_model_name": rec_model,
+                            "use_doc_orientation_classify": False,
+                            "use_doc_unwarping": False,
+                            "use_textline_orientation": False,
+                            "use_table_recognition": True,
+                            "use_seal_recognition": False,
+                            "use_formula_recognition": False,
+                            "use_chart_recognition": False,
+                            **runtime_kwargs,
                         }
-                    },
-                )
-            else:
-                kwargs["device"] = "gpu" if use_gpu else "cpu"
-                if not use_gpu:
-                    kwargs["cpu_threads"] = cpu_threads
-            self._ocr = PaddleOCR(**kwargs)
-            return self._ocr
+                        self._ocr = cls(**_filter_callable_kwargs(cls, raw_kwargs))
+                        self._active_mode = "pp_structurev3"
+                        return self._ocr
+                    if mode == "table_v2":
+                        cls = getattr(paddleocr, "TableRecognitionPipelineV2", None)
+                        if cls is None:
+                            continue
+                        raw_kwargs = {
+                            "text_detection_model_name": det_model,
+                            "text_recognition_model_name": rec_model,
+                            "use_doc_orientation_classify": False,
+                            "use_doc_unwarping": False,
+                            "use_ocr_model": True,
+                            **runtime_kwargs,
+                        }
+                        self._ocr = cls(**_filter_callable_kwargs(cls, raw_kwargs))
+                        self._active_mode = "table_v2"
+                        return self._ocr
+                    cls = getattr(paddleocr, "PaddleOCR")
+                    raw_kwargs = {
+                        "text_detection_model_name": det_model,
+                        "text_recognition_model_name": rec_model,
+                        "use_doc_orientation_classify": False,
+                        "use_doc_unwarping": False,
+                        "use_textline_orientation": False,
+                        **runtime_kwargs,
+                    }
+                    self._ocr = cls(**_filter_callable_kwargs(cls, raw_kwargs))
+                    self._active_mode = "ocr"
+                    return self._ocr
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("No supported PaddleOCR pipeline class found in `paddleocr` package.")
 
     async def predict_page(
         self,
@@ -1014,49 +1353,13 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         start_t = time.perf_counter()
 
         def _run() -> tuple[str, list[dict[str, Any]]]:
-            ocr = self._ensure_ocr()
-            raw_results = ocr.predict(input=str(image_path))
-            boxes: list[dict[str, Any]] = []
-            for res in raw_results:
-                data = getattr(res, "json", res)
-                data = data() if callable(data) else data
-                data = data.get("res", data) if isinstance(data, dict) else {}
-                texts = data.get("rec_texts", [])
-                scores = data.get("rec_scores", [])
-                polys = data.get("rec_polys", [])
-                for text, score, poly in zip(texts, scores, polys):
-                    t = str(text).strip()
-                    if t:
-                        poly_list = [[float(pt[0]), float(pt[1])] for pt in poly]
-                        xs = [pt[0] for pt in poly_list]
-                        ys = [pt[1] for pt in poly_list]
-                        boxes.append(
-                            {
-                                "text": t,
-                                "score": float(score),
-                                "polygon": poly_list,
-                                "bbox": [min(xs), min(ys), max(xs), max(ys)],
-                                "coord_mode": "pixel",
-                                "category": "line",
-                            }
-                        )
-            ordered = sort_ocr_boxes_reading_order(boxes)
-            enriched_boxes: list[dict[str, Any]] = []
-            for ob in ordered:
-                pts = ob.get("polygon", [])
-                xs = [float(p[0]) for p in pts] if pts else [0.0]
-                ys = [float(p[1]) for p in pts] if pts else [0.0]
-                enriched_boxes.append(
-                    {
-                        "text": ob["text"],
-                        "score": ob.get("score"),
-                        "polygon": pts,
-                        "bbox": [min(xs), min(ys), max(xs), max(ys)],
-                        "coord_mode": "pixel",
-                        "category": "line",
-                    }
-                )
-            return join_reading_order_lines(boxes), enriched_boxes
+            pipeline = self._ensure_ocr()
+            raw_results = pipeline.predict(input=str(image_path))
+            if self._active_mode == "pp_structurev3":
+                return _parse_ppstructure_v3_results(raw_results)
+            if self._active_mode == "table_v2":
+                return _parse_table_v2_results(raw_results)
+            return _parse_plain_paddleocr_results(raw_results)
 
         try:
             text, boxes = await asyncio.to_thread(_run)
