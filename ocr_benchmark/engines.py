@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import importlib.util
 import inspect
 import json
@@ -13,6 +14,7 @@ import random
 import re
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -1225,6 +1227,48 @@ def _parse_table_v2_results(raw_results: Any) -> tuple[str, list[dict[str, Any]]
     return "\n\n".join(page_texts), _enrich_sorted_boxes(all_boxes)
 
 
+def _maybe_downscale_image_for_paddle(image_path: Path, max_side: int) -> tuple[Path, float, Path | None]:
+    """Downscale oversized scans above `max_side` px to prevent CPU OOM in PaddleOCR pipelines."""
+    if max_side <= 0:
+        return image_path, 1.0, None
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        return image_path, 1.0, None
+
+    try:
+        with Image.open(image_path) as img:
+            w, h = img.size
+            longest = max(w, h)
+            if longest <= max_side:
+                return image_path, 1.0, None
+            scale = max_side / float(longest)
+            new_w = max(1, round(w * scale))
+            new_h = max(1, round(h * scale))
+            resample_ns = getattr(Image, "Resampling", Image)
+            resized = img.convert("RGB").resize((new_w, new_h), resample=getattr(resample_ns, "LANCZOS"))
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            resized.save(tmp_path, format="PNG")
+            return tmp_path, scale, tmp_path
+    except Exception:
+        return image_path, 1.0, None
+
+
+def _rescale_boxes(boxes: list[dict[str, Any]], inv_scale: float) -> list[dict[str, Any]]:
+    """Scale downscaled-image box/polygon coordinates back to original image pixel coordinates."""
+    if not boxes or abs(inv_scale - 1.0) <= 1e-6:
+        return boxes
+    scaled: list[dict[str, Any]] = []
+    for box in boxes:
+        poly = box.get("polygon") or []
+        new_poly = [[float(pt[0]) * inv_scale, float(pt[1]) * inv_scale] for pt in poly]
+        bbox = box.get("bbox") or []
+        new_bbox = [float(v) * inv_scale for v in bbox[:4]]
+        scaled.append({**box, "polygon": new_poly, "bbox": new_bbox})
+    return scaled
+
+
 class PaddleOCRV5ThaiEngine(OCREngineAdapter):
     """Adapter for PaddleOCR PP-StructureV3 / PP-TableMagic (PP-OCRv5 Thai + HTML Tables)."""
 
@@ -1232,6 +1276,7 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         self._spec = spec
         self._ocr: Any = None
         self._active_mode: str = "ocr"
+        self._effective_max_side: int = 1600
         self._init_lock = threading.Lock()
         self._predict_lock = threading.Lock()
 
@@ -1284,7 +1329,16 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
             if not use_table:
                 requested_mode = "ocr"
 
+            max_side = int(opts.get("max_side", 1920))
+            if max_side > 0 and requested_mode in {"pp_structurev3", "table_v2"}:
+                self._effective_max_side = max(1600, max_side)
+            else:
+                self._effective_max_side = max_side
+
             runtime_kwargs, det_model, rec_model = self._build_runtime_kwargs()
+            if self._effective_max_side > 0:
+                runtime_kwargs.setdefault("text_det_limit_side_len", self._effective_max_side)
+                runtime_kwargs.setdefault("text_det_limit_type", "max")
 
             candidates = (
                 ["pp_structurev3", "table_v2", "ocr"]
@@ -1359,13 +1413,26 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
 
         def _run() -> tuple[str, list[dict[str, Any]]]:
             pipeline = self._ensure_ocr()
-            with self._predict_lock:
-                raw_results = pipeline.predict(input=str(image_path))
-            if self._active_mode == "pp_structurev3":
-                return _parse_ppstructure_v3_results(raw_results)
-            if self._active_mode == "table_v2":
-                return _parse_table_v2_results(raw_results)
-            return _parse_plain_paddleocr_results(raw_results)
+            infer_path, scale, tmp_path = _maybe_downscale_image_for_paddle(
+                image_path,
+                self._effective_max_side,
+            )
+            try:
+                with self._predict_lock:
+                    raw_results = pipeline.predict(input=str(infer_path))
+                if self._active_mode == "pp_structurev3":
+                    text, boxes = _parse_ppstructure_v3_results(raw_results)
+                elif self._active_mode == "table_v2":
+                    text, boxes = _parse_table_v2_results(raw_results)
+                else:
+                    text, boxes = _parse_plain_paddleocr_results(raw_results)
+                if scale > 0.0 and abs(scale - 1.0) > 1e-6:
+                    boxes = _rescale_boxes(boxes, 1.0 / scale)
+                return text, boxes
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                gc.collect()
 
         try:
             text, boxes = await asyncio.to_thread(_run)

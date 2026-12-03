@@ -1450,6 +1450,15 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertEqual(pm_tv2.pred_table_count, 1)
             self.assertAlmostEqual(float(pm_tv2.teds or 0.0), 1.0, places=5)
 
+        from ocr_benchmark.engines import _rescale_boxes
+
+        scaled = _rescale_boxes(
+            [{"text": "ท", "polygon": [[10.0, 20.0], [50.0, 20.0], [50.0, 40.0], [10.0, 40.0]], "bbox": [10.0, 20.0, 50.0, 40.0]}],
+            inv_scale=2.0,
+        )
+        self.assertEqual(scaled[0]["bbox"], [20.0, 40.0, 100.0, 80.0])
+        self.assertEqual(scaled[0]["polygon"][2], [100.0, 80.0])
+
 
 if __name__ == "__main__":
     unittest.main()
