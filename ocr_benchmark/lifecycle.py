@@ -50,6 +50,8 @@ def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
         "PADDLE_PDX_CACHE_HOME": str(paddle_dir),
         "PADDLE_PDX_MODEL_SOURCE": "BOS",
         "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True",
+        "PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT": "0",
+        "FLAGS_use_mkldnn": "0",
         "EASYOCR_MODULE_PATH": str(easyocr_dir),
         "TORCH_HOME": str(torch_dir),
         "TESSDATA_PREFIX": str(tess_dir),

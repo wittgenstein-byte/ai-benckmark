@@ -1233,6 +1233,7 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         self._ocr: Any = None
         self._active_mode: str = "ocr"
         self._init_lock = threading.Lock()
+        self._predict_lock = threading.Lock()
 
     def _build_runtime_kwargs(self) -> tuple[dict[str, Any], str, str]:
         opts = self._spec.engine_options
@@ -1263,6 +1264,7 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
             runtime_kwargs["device"] = "gpu:0" if use_gpu else "cpu"
             if not use_gpu:
                 runtime_kwargs["cpu_threads"] = cpu_threads
+                runtime_kwargs["enable_mkldnn"] = bool(opts.get("enable_mkldnn", False))
         return runtime_kwargs, det_model, rec_model
 
     def _ensure_ocr(self) -> Any:
@@ -1271,9 +1273,12 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         with self._init_lock:
             if self._ocr is not None:
                 return self._ocr
-            import paddleocr  # type: ignore
-
             opts = self._spec.engine_options
+            use_gpu = bool(opts.get("use_gpu", False))
+            if not use_gpu and not bool(opts.get("enable_mkldnn", False)):
+                os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "0")
+                os.environ.setdefault("FLAGS_use_mkldnn", "0")
+            import paddleocr  # type: ignore
             requested_mode = str(opts.get("pipeline", "pp_structurev3")).lower()
             use_table = bool(opts.get("use_table_recognition", True))
             if not use_table:
@@ -1354,7 +1359,8 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
 
         def _run() -> tuple[str, list[dict[str, Any]]]:
             pipeline = self._ensure_ocr()
-            raw_results = pipeline.predict(input=str(image_path))
+            with self._predict_lock:
+                raw_results = pipeline.predict(input=str(image_path))
             if self._active_mode == "pp_structurev3":
                 return _parse_ppstructure_v3_results(raw_results)
             if self._active_mode == "table_v2":

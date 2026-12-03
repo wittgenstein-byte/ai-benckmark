@@ -1341,9 +1341,12 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
 
         html_tbl = "<table><tr><td>รายการ</td><td>จำนวนเงิน</td></tr><tr><td>ค่าวัสดุ</td><td>1,500</td></tr></table>"
 
+        recorded_v3_kwargs: dict[str, object] = {}
+
         class _FakePPStructureV3:
-            def __init__(self, **_kwargs: object) -> None:
-                pass
+            def __init__(self, **kwargs: object) -> None:
+                recorded_v3_kwargs.clear()
+                recorded_v3_kwargs.update(kwargs)
 
             def predict(self, input: str) -> list[object]:  # noqa: A002
                 return [
@@ -1402,7 +1405,10 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
         fake_paddleocr.TableRecognitionPipelineV2 = _FakeTableV2  # type: ignore[attr-defined]
         fake_paddleocr.PaddleOCR = _FakePlainPaddle  # type: ignore[attr-defined]
 
-        with patch.dict(sys.modules, {"paddleocr": fake_paddleocr}):
+        with (
+            patch.dict(sys.modules, {"paddleocr": fake_paddleocr}),
+            patch("ocr_benchmark.engines.importlib.util.find_spec", return_value=object()),
+        ):
             spec_v3 = OCRModelSpec(
                 name="paddleocr-ppocrv5-thai",
                 display_name="Paddle PP-StructureV3",
@@ -1410,6 +1416,8 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
                 engine_options={"pipeline": "pp_structurev3", "use_table_recognition": True},
             )
             pred_v3 = asyncio.run(PaddleOCRV5ThaiEngine(spec_v3).predict_page(Path("p.png"), spec_v3, 10.0))
+            self.assertIs(recorded_v3_kwargs.get("enable_mkldnn"), False)
+            self.assertEqual(os.environ.get("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"), "0")
             self.assertTrue(pred_v3.success, msg=pred_v3.error or "")
             self.assertIn("<table>", pred_v3.text)
             self.assertEqual(len(pred_v3.boxes), 5)
