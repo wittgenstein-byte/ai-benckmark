@@ -129,10 +129,10 @@ def save_leaderboard_and_report(
 
     md_lines.extend([
         "",
-        "## แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy — TEDS & Validity)",
+        "## แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy — TEDS & Unified 2D Grid Validity)",
         "",
-        "| อันดับ | โมเดล | TEDS (%) | TEDS-Struct (%) | หน้าที่ GT มีตาราง | หน้าที่ OCR สร้างตาราง | Table Parse Validity (%) | หมายเหตุ Schema |",
-        "|---:|---|---:|---:|---:|---:|---:|---|",
+        "| อันดับ | โมเดล | TEDS (%) | TEDS-Struct (%) | หน้าที่ GT มีตาราง | ตารางที่สร้าง (หน้า/ตาราง) | Parse% | Render% | Grid-strict% | RowCons (%) | แถวล้น (Overflow) |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
 
     for rank, item in enumerate(sorted_results, 1):
@@ -141,16 +141,26 @@ def save_leaderboard_and_report(
         avg_teds_s = m.get("avg_teds_struct")
         gt_tbl_pages = int(m.get("gt_table_pages", 0))
         pred_tbl_pages = int(m.get("pages_with_pred_tables", 0))
-        valid_pct = m.get("table_parse_validity_pct")
+        total_tbls = int(m.get("total_pred_tables", pred_tbl_pages))
+        parse_pct = m.get("table_parse_pct") if m.get("table_parse_pct") is not None else m.get("table_parse_validity_pct")
+        render_pct = m.get("table_render_pct")
+        strict_pct = m.get("table_grid_strict_pct")
+        row_cons_pct = m.get("table_row_consistency_pct")
+        overflow_cnt = int(m.get("table_overflow_count", 0))
 
         teds_str = f"**{avg_teds * 100:.2f}%**" if avg_teds is not None else "N/A"
         teds_s_str = f"{avg_teds_s * 100:.2f}%" if avg_teds_s is not None else "N/A"
-        valid_str = f"**{valid_pct:.1f}%**" if valid_pct is not None else "-"
-        note = "วัด TEDS เทียบตาราง GT จริง" if gt_tbl_pages > 0 else "GT เป็นข้อความแบน (Flat Text) จึงแสดง TEDS = N/A"
+        created_str = f"{pred_tbl_pages} / {total_tbls}"
+        parse_str = f"{parse_pct:.1f}%" if parse_pct is not None else "-"
+        render_str = f"{render_pct:.1f}%" if render_pct is not None else "-"
+        strict_str = f"**{strict_pct:.1f}%**" if strict_pct is not None else "-"
+        row_cons_str = f"{row_cons_pct:.1f}%" if row_cons_pct is not None else "-"
+        overflow_str = f"{overflow_cnt}" if total_tbls > 0 else "-"
 
         md_lines.append(
             f"| {rank} | `{item['model']['name']}` | {teds_str} | {teds_s_str} | "
-            f"{gt_tbl_pages} | {pred_tbl_pages} | {valid_str} | {note} |"
+            f"{gt_tbl_pages} | {created_str} | {parse_str} | {render_str} | "
+            f"{strict_str} | {row_cons_str} | {overflow_str} |"
         )
 
     if bootstrap_ci and bootstrap_ci.get("models"):
@@ -208,7 +218,16 @@ def save_leaderboard_and_report(
         sys_sum = item["system"]
         b = item["bottleneck"]
         teds_desc = f"{m['avg_teds'] * 100:.2f}%" if m.get("avg_teds") is not None else "N/A (Flat GT)"
-        tbl_valid_desc = f"{m['table_parse_validity_pct']:.1f}%" if m.get("table_parse_validity_pct") is not None else "-"
+        p_pct = m.get("table_parse_pct") if m.get("table_parse_pct") is not None else m.get("table_parse_validity_pct")
+        r_pct = m.get("table_render_pct")
+        s_pct = m.get("table_grid_strict_pct")
+        rc_pct = m.get("table_row_consistency_pct")
+        ov_cnt = int(m.get("table_overflow_count", 0))
+        grid_desc = (
+            f"Parse `{p_pct:.1f}%` | Render `{r_pct:.1f}%` | Grid-strict `{s_pct:.1f}%` | RowCons `{rc_pct:.1f}%` | Overflow `{ov_cnt}`"
+            if (p_pct is not None and r_pct is not None and s_pct is not None and rc_pct is not None)
+            else (f"Parse `{p_pct:.1f}%`" if p_pct is not None else "-")
+        )
         md_lines.extend([
             f"### `{spec['name']}` ({spec['display_name']})",
             (
@@ -217,7 +236,7 @@ def save_leaderboard_and_report(
                 f"TrueDel `{int(m.get('total_true_deletions', m['total_deletions'])):,}` | Reloc `{int(m.get('total_relocated_chars', 0)):,}` | "
                 f"Completeness `{m['avg_completeness_ratio'] * 100:.1f}%` (หน้าข้อความหายผิดปกติ: `{m['recall_warning_pages']}` หน้า)"
             ),
-            f"- **แกนที่ 2 (โครงสร้างตาราง)**: TEDS `{teds_desc}` | พบตาราง `{m.get('pages_with_pred_tables', 0)}` หน้า | Table Parse Validity `{tbl_valid_desc}`",
+            f"- **แกนที่ 2 (โครงสร้างตาราง)**: TEDS `{teds_desc}` | พบตาราง `{m.get('pages_with_pred_tables', 0)}` หน้า (`{m.get('total_pred_tables', m.get('pages_with_pred_tables', 0))}` ตาราง) | {grid_desc}",
             f"- **ความเร็วและปริมาณงาน**: Latency p95 **`{m['latency_p95_ms']:.1f} ms`** (`{m['latency_p95_s']:.2f} s`) | Throughput `{m['pages_per_min']:.1f} pages/min` (**`{m['pages_per_day']:,.0f} pages/day`**) | `{m['chars_per_sec']:.1f} chars/s`",
             f"- **วงจรโหลด/คืนพื้นที่**: Pull `{m['pull_time_s']:.1f} s` | Load/Ready `{m['load_ready_time_s']:.1f} s` | Disk `{m['model_disk_gb']:.2f} GB` | Purged `{m['purged_freed_gb']:.2f} GB` (`{m['weights_purged']}`)",
             f"- **ทรัพยากรเครื่อง**: CPU avg `{sys_sum.get('cpu_avg_pct', 0.0):.1f}%` | RAM peak `{sys_sum.get('ram_peak_used_gb', 0.0):.1f} GB` | Bottleneck: `{b['primary_bottleneck']}`",

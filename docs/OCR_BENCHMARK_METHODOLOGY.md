@@ -103,8 +103,13 @@
 - **Completeness Ratio & Recall Warning**: สัดส่วนความยาว `pred_chars / gt_chars` พร้อมธงเตือนเมื่อ `completeness < 0.85` (สำหรับหน้าที่ `gt_chars >= 20`)
 
 ### แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy)
-- **TEDS (%)** และ **TEDS-Struct (%)**: สกัดโครงสร้างตาราง (HTML/Markdown/LaTeX) แล้วคำนวณ Tree Edit Distance-based Similarity เฉพาะหน้าที่มีตารางใน Ground Truth (หาก Ground Truth เป็นข้อความแบน จะแสดง `N/A`)
-- **Table Parse Validity (%)**: สัดส่วนหน้าที่โมเดลสร้างตารางออกมาแล้วโครงสร้าง tag/column ถูกต้องสมบูรณ์
+- **TEDS (%)** และ **TEDS-Struct (%)**: คำนวณ Zhang-Shasha Tree Edit Distance จาก **ผลดิบที่โมเดลสร้างออกมาโดยตรง (ห้าม pre-normalize หรือเติมช่องว่างก่อนคำนวณ)** เพื่อลงโทษโครงสร้างที่เพี้ยนตามสัดส่วนจริง เฉพาะหน้าที่มีตารางใน Ground Truth (หาก Ground Truth เป็นข้อความแบน จะแสดง `N/A`)
+- **Unified 2D Grid Validation Across Formats (HTML / LaTeX / Markdown)**: แปลงตารางทุกฟอร์แมตเข้าสู่โมเดลกริด 2 มิติเดียวกันโดยกระจาย `colspan` / `rowspan` ให้ครบ และแยกวัด 4 ระดับ (แถวที่ล้นความกว้างเป้าหมายจะถูกติด flag `row_overflow` โดยไม่เติมช่องให้เงียบๆ):
+  - **`Parse%`**: ไวยากรณ์/แท็กเปิด-ปิดครบ (`<table>...</table>`, `\begin{tabular}...\end{tabular}`, Markdown pipe/separator) และ parse แถวได้
+  - **`Render%`**: ผ่าน `Parse%` และไม่มีแถวไหนล้นเกิน `target_cols` หรือ `span_collision` (`target_cols` ของ LaTeX ใช้จำนวนคอลัมน์จาก column spec เช่น `{|c|p{6cm}|c|}`, HTML ใช้ `<colgroup>`/`<col>` หรือความกว้างฐานนิยมที่มีหัวตารางร่วมพิจารณา)
+  - **`Grid-strict%`**: ผ่าน `Render%` และทุกแถวมีขนาดกริดหลังกระจาย span ตรง `target_cols` สมบูรณ์ ไม่มีช่องขาด (`row_underflow`) หรือ `rowspan` ค้างเกินแถวล่าง
+  - **`RowCons (%)`**: สัดส่วนเฉลี่ยต่อเนื่องของแถวที่ความกว้างหลังกระจาย span ตรง `target_cols` พอดี (ช่วยแยกโมเดลที่เพี้ยนแค่ 1 แถวออกจากโมเดลที่พังทั้งตาราง)
+- **หมายเหตุสำหรับงานปลายน้ำ (`to_dataframe_grid`)**: การปรับขนาดกริดให้เป็นสี่เหลี่ยมผืนผ้าพร้อม metadata แถวล้น ใช้เฉพาะตอนส่งออกเข้า DataFrame/Excel เท่านั้น ไม่นำมาปนใน `TEDS` หรือ `Grid-strict%`
 
 ### แกนความเร็วและทรัพยากร (Speed & Resource Efficiency)
 - **Per-page Latency (รายงานเฉพาะ `p95`)**: `latency_p95_ms` / `latency_p95_s` ต่อหน้า และ `ttft_p95_ms` (Time-to-First-Token สำหรับ VLM แบบ streaming)
