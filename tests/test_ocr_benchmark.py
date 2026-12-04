@@ -1635,6 +1635,143 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertIn("58.3 GB Unified", report_txt)
             self.assertNotIn("0.0 GB VRAM", report_txt)
 
+    def test_unified_html_latex_grid_validity_levels_and_unnormalized_teds(self) -> None:
+        from llm_benchmark.monitor import diagnose_bottleneck, summarize_system_samples
+        from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
+        from ocr_benchmark.table_parser import compute_teds_score, extract_tables_and_segments
+
+        # 1. Symmetry: equivalent 4x3 tables where 1 row overflows to 4 cols
+        html_overflow = (
+            "<table>"
+            "<tr><th>A</th><th>B</th><th>C</th></tr>"
+            "<tr><td>1</td><td>2</td><td>3</td></tr>"
+            "<tr><td>4</td><td>5</td><td>6</td><td>EXTRA</td></tr>"
+            "<tr><td>7</td><td>8</td><td>9</td></tr>"
+            "</table>"
+        )
+        latex_overflow = (
+            r"\begin{tabular}{|c|c|c|}"
+            "\nA & B & C \\\\\n"
+            "1 & 2 & 3 \\\\\n"
+            "4 & 5 & 6 & EXTRA \\\\\n"
+            "7 & 8 & 9 \\\\\n"
+            r"\end{tabular}"
+        )
+        for sample in (html_overflow, latex_overflow):
+            _, tbls = extract_tables_and_segments(sample)
+            self.assertEqual(len(tbls), 1)
+            t = tbls[0]
+            self.assertTrue(t.parse_valid)
+            self.assertFalse(t.render_valid)
+            self.assertFalse(t.grid_strict_valid)
+            self.assertTrue(t.has_row_overflow)
+            self.assertEqual(t.target_cols, 3)
+            self.assertAlmostEqual(t.row_consistency, 0.75, places=5)
+
+        # 2. Symmetry: equivalent 4x3 tables where 1 row underflows to 2 cols
+        html_underflow = (
+            "<table>"
+            "<tr><th>A</th><th>B</th><th>C</th></tr>"
+            "<tr><td>1</td><td>2</td><td>3</td></tr>"
+            "<tr><td>4</td><td>5</td></tr>"
+            "<tr><td>7</td><td>8</td><td>9</td></tr>"
+            "</table>"
+        )
+        latex_underflow = (
+            r"\begin{tabular}{|c|c|c|}"
+            "\nA & B & C \\\\\n"
+            "1 & 2 & 3 \\\\\n"
+            "4 & 5 \\\\\n"
+            "7 & 8 & 9 \\\\\n"
+            r"\end{tabular}"
+        )
+        for sample in (html_underflow, latex_underflow):
+            _, tbls = extract_tables_and_segments(sample)
+            self.assertEqual(len(tbls), 1)
+            t = tbls[0]
+            self.assertTrue(t.parse_valid)
+            self.assertTrue(t.render_valid)
+            self.assertFalse(t.grid_strict_valid)
+            self.assertFalse(t.has_row_overflow)
+            self.assertTrue(t.has_row_underflow)
+            self.assertEqual(t.target_cols, 3)
+            self.assertAlmostEqual(t.row_consistency, 0.75, places=5)
+
+        # 3. HTML <colgroup> declared_cols & rowspan overflow detection
+        html_colgroup_ov = (
+            "<table><colgroup><col span=\"2\"></colgroup>"
+            "<tr><td>A</td><td>B</td><td>C</td></tr>"
+            "<tr><td>1</td><td>2</td></tr>"
+            "</table>"
+        )
+        _, cg_tbls = extract_tables_and_segments(html_colgroup_ov)
+        self.assertEqual(cg_tbls[0].declared_cols, 2)
+        self.assertFalse(cg_tbls[0].render_valid)
+        self.assertTrue(cg_tbls[0].has_row_overflow)
+
+        html_rowspan_ov = (
+            "<table>"
+            "<tr><td rowspan=\"2\">L</td><td>R1</td></tr>"
+            "<tr><td>A</td><td>B</td></tr>"
+            "</table>"
+        )
+        _, rs_tbls = extract_tables_and_segments(html_rowspan_ov)
+        self.assertEqual(rs_tbls[0].target_cols, 2)
+        self.assertFalse(rs_tbls[0].render_valid)
+        self.assertTrue(rs_tbls[0].has_row_overflow)
+
+        # 4. Unclosed HTML & LaTeX tables
+        for broken in ("<table><tr><td>ก</td><td>ข</td></tr>", r"\begin{tabular}{cc} ก & ข \\"):
+            _, br_tbls = extract_tables_and_segments(broken)
+            self.assertEqual(len(br_tbls), 1)
+            self.assertFalse(br_tbls[0].parse_valid)
+            self.assertFalse(br_tbls[0].render_valid)
+            self.assertFalse(br_tbls[0].grid_strict_valid)
+            self.assertAlmostEqual(br_tbls[0].row_consistency, 0.0, places=5)
+
+        # 5. Un-normalized TEDS invariant (raw rows are not padded before TEDS)
+        gt_2x2 = "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>"
+        jagged_2x2 = "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td></tr></table>"
+        _, gt_t = extract_tables_and_segments(gt_2x2)
+        _, jag_t = extract_tables_and_segments(jagged_2x2)
+        teds_raw, teds_s_raw = compute_teds_score(gt_t, jag_t)
+        self.assertLess(teds_raw, 1.0)
+        self.assertLess(teds_s_raw, 1.0)
+        self.assertEqual(len(jag_t[0].rows[1]), 1)
+
+        # 6. End-to-end evaluate_page + aggregate + report
+        pm_ov, _, _, _ = evaluate_page("doc_ov", "tbl", gt_2x2, html_overflow, 25.0, gt_table_raw=gt_2x2)
+        pm_un, _, _, _ = evaluate_page("doc_un", "tbl", gt_2x2, latex_underflow, 25.0, gt_table_raw=gt_2x2)
+        self.assertEqual(pm_ov.pred_table_overflow_count, 1)
+        self.assertAlmostEqual(float(pm_ov.pred_table_render_rate or 0.0), 0.0, places=5)
+        self.assertAlmostEqual(float(pm_un.pred_table_render_rate or 0.0), 1.0, places=5)
+        self.assertAlmostEqual(float(pm_un.pred_table_grid_strict_rate or 0.0), 0.0, places=5)
+
+        agg = aggregate_model_metrics([pm_ov, pm_un], total_inference_s=1.0)
+        self.assertAlmostEqual(float(agg.table_parse_pct or 0.0), 100.0, places=1)
+        self.assertAlmostEqual(float(agg.table_render_pct or 0.0), 50.0, places=1)
+        self.assertAlmostEqual(float(agg.table_grid_strict_pct or 0.0), 0.0, places=1)
+        self.assertAlmostEqual(float(agg.table_row_consistency_pct or 0.0), 75.0, places=1)
+        self.assertEqual(agg.table_overflow_count, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_grid"
+            sys_sum = summarize_system_samples([])
+            bneck = diagnose_bottleneck(sys_sum)
+            m_spec = OCRModelSpec(name="test-grid", display_name="Test Grid", engine_type="mock")
+            written = save_leaderboard_and_report(
+                run_dir=run_dir,
+                run_id="run_grid",
+                bench_config=OCRBenchmarkConfig(),
+                manifest={"dataset_id": "ds", "sample_size": 2, "total_human_verified_found": 2},
+                model_results=[build_model_result_payload(m_spec, agg, sys_sum, bneck, {}, run_dir, run_dir)],
+            )
+            rep_md = written["report_md"].read_text(encoding="utf-8")
+            self.assertIn("Parse%", rep_md)
+            self.assertIn("Render%", rep_md)
+            self.assertIn("Grid-strict%", rep_md)
+            self.assertIn("RowCons (%)", rep_md)
+
 
 if __name__ == "__main__":
     unittest.main()
