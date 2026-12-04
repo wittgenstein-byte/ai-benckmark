@@ -76,7 +76,7 @@ RUN set -eux; \
     if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ] && [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
       pip install "$SPARK_PADDLE_WHEEL_URL"; \
     fi; \
-    pip install "paddleocr>=3.0.0"; \
+    pip install "paddleocr[doc-parser]>=3.0.0"; \
     if [ "$SYS_TORCH_OK" = "1" ]; then \
       rm -rf /opt/ocr-venv/lib/python*/site-packages/torch \
              /opt/ocr-venv/lib/python*/site-packages/torch-* \

@@ -1468,6 +1468,25 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
         self.assertEqual(scaled[0]["bbox"], [20.0, 40.0, 100.0, 80.0])
         self.assertEqual(scaled[0]["polygon"][2], [100.0, 80.0])
 
+        class _MissingDocParser:
+            def __init__(self, **_kwargs: object) -> None:
+                raise RuntimeError("DependencyError: doc-parser group required")
+
+        broken_paddleocr = types.ModuleType("paddleocr")
+        broken_paddleocr.PPStructureV3 = _MissingDocParser  # type: ignore[attr-defined]
+        broken_paddleocr.TableRecognitionPipelineV2 = _MissingDocParser  # type: ignore[attr-defined]
+        broken_paddleocr.PaddleOCR = _FakePlainPaddle  # type: ignore[attr-defined]
+        with patch.dict(sys.modules, {"paddleocr": broken_paddleocr}):
+            fail_spec = OCRModelSpec(
+                name="paddleocr-ppocrv5-thai",
+                display_name="Paddle Missing DocParser",
+                engine_type="paddleocr_v5_thai",
+                engine_options={"pipeline": "pp_structurev3", "use_table_recognition": True},
+            )
+            fail_pred = asyncio.run(PaddleOCRV5ThaiEngine(fail_spec).predict_page(Path("p.png"), fail_spec, 10.0))
+            self.assertFalse(fail_pred.success)
+            self.assertIn("paddleocr[doc-parser]", fail_pred.error or "")
+
 
 if __name__ == "__main__":
     unittest.main()

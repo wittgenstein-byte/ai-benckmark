@@ -14,6 +14,7 @@ import random
 import re
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1340,11 +1341,13 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
                 runtime_kwargs.setdefault("text_det_limit_side_len", self._effective_max_side)
                 runtime_kwargs.setdefault("text_det_limit_type", "max")
 
-            candidates = (
-                ["pp_structurev3", "table_v2", "ocr"]
-                if requested_mode == "pp_structurev3"
-                else (["table_v2", "ocr"] if requested_mode == "table_v2" else ["ocr"])
-            )
+            allow_plain_fallback = bool(opts.get("allow_plain_ocr_fallback", False))
+            if requested_mode == "pp_structurev3":
+                candidates = ["pp_structurev3", "table_v2"] + (["ocr"] if allow_plain_fallback else [])
+            elif requested_mode == "table_v2":
+                candidates = ["table_v2"] + (["ocr"] if allow_plain_fallback else [])
+            else:
+                candidates = ["ocr"]
             last_exc: Exception | None = None
             for mode in candidates:
                 try:
@@ -1396,9 +1399,19 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
                     return self._ocr
                 except Exception as exc:
                     last_exc = exc
+                    print(
+                        f"[PaddleOCR] WARNING: '{mode}' pipeline init failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     continue
 
             if last_exc is not None:
+                exc_msg = f"{type(last_exc).__name__}: {last_exc}"
+                if "doc-parser" in exc_msg or "DependencyError" in exc_msg:
+                    raise RuntimeError(
+                        f"{last_exc} (Hint: install `pip install \"paddleocr[doc-parser]>=3.0.0\"`)"
+                    ) from last_exc
                 raise last_exc
             raise RuntimeError("No supported PaddleOCR pipeline class found in `paddleocr` package.")
 
