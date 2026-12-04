@@ -1487,6 +1487,154 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertFalse(fail_pred.success)
             self.assertIn("paddleocr[doc-parser]", fail_pred.error or "")
 
+    def test_gb10_readiness_timeout_preflight_unified_memory_and_dockerfile(self) -> None:
+        import types
+        from llm_benchmark.monitor import BottleneckDiagnosis, SystemSummary
+        from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
+        from ocr_benchmark.metrics import ModelAggregateMetrics
+        from ocr_benchmark.preflight import _probe_local_engine
+        from ocr_benchmark.report import save_leaderboard_and_report
+        from ocr_benchmark.runner import run_single_model
+
+        root = Path(__file__).resolve().parent.parent
+        for cfg_name in ("ocr_models.yaml", "ocr_models.json"):
+            _, models = load_ocr_config(root / "configs" / cfg_name)
+            self.assertEqual(models["openthai2.0-qwen3.8-27b"].request_timeout_s, 600.0)
+            self.assertIn("<table>", models["openthai2.0-qwen3.8-27b"].user_prompt)
+            self.assertEqual(models["qwen36-35b-a3b-vlm"].concurrency, 4)
+            self.assertEqual(models["qwen36-35b-a3b-vlm"].request_timeout_s, 600.0)
+            self.assertIn("<table>", models["qwen36-35b-a3b-vlm"].user_prompt)
+            self.assertEqual(models["paddleocr-ppocrv5-thai"].concurrency, 1)
+
+        dockerfile_txt = (root / "docker" / "ocr" / "Dockerfile.pipelines.spark").read_text(encoding="utf-8")
+        self.assertIn("paddleocr[doc-parser]>=3.0.0", dockerfile_txt)
+        self.assertIn("from paddleocr import PPStructureV3", dockerfile_txt)
+
+        # Preflight must reject paddleocr package missing PPStructureV3 / doc-parser
+        no_v3_mod = types.ModuleType("paddleocr")
+        with patch.dict(sys.modules, {"paddleocr": no_v3_mod}):
+            pf_res = _probe_local_engine("paddleocr_v5_thai")
+            self.assertFalse(pf_res["ok"])
+            self.assertIn("PPStructureV3", pf_res["detail"])
+
+        # Per-model request_timeout_s overrides bench_config.request_timeout_s in run_single_model
+        recorded_timeouts: list[float] = []
+
+        class _TimeoutSpyEngine:
+            async def predict_page(self, image_path, spec, timeout_s, ground_truth_hint=""):
+                recorded_timeouts.append(float(timeout_s))
+                from ocr_benchmark.engines import OCRPagePrediction
+
+                return OCRPagePrediction(success=True, text="ทดสอบ", latency_ms=5.0)
+
+            async def close(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            img_path = tmp_path / "p.png"
+            img_path.write_bytes(b"png")
+            from ocr_benchmark.dataset import OCRSample
+
+            sample = OCRSample(
+                sample_index=0,
+                doc_id="doc_to_1",
+                config_name="gov",
+                split_name="test",
+                image_path=str(img_path),
+                ground_truth="ทดสอบ",
+            )
+            spec = OCRModelSpec(
+                name="openthai2.0-qwen3.8-27b",
+                display_name="OpenThai 27B",
+                engine_type="mock",
+                concurrency=1,
+                request_timeout_s=600.0,
+                purge_after_run=False,
+            )
+            bcfg = OCRBenchmarkConfig(
+                data_dir=str(tmp_path / "data"),
+                output_dir=str(tmp_path / "out"),
+                warmup_pages=1,
+                request_timeout_s=300.0,
+                save_diff_images=False,
+                purge_weights_after_model=False,
+            )
+            with patch("ocr_benchmark.runner.create_ocr_engine", return_value=_TimeoutSpyEngine()):
+                asyncio.run(
+                    run_single_model(
+                        spec=spec,
+                        samples=[sample],
+                        bench_config=bcfg,
+                        run_dir=tmp_path / "run_to",
+                        run_id="run_to",
+                        backend_override="mock",
+                        use_docker=False,
+                    )
+                )
+            self.assertEqual(recorded_timeouts, [600.0, 600.0])
+
+            # Unified memory GPU (gpu_detected=True, vram_total=0) renders GB Unified instead of 0.0 GB VRAM
+            unified_sys = SystemSummary(
+                sample_count=1,
+                cpu_avg_pct=10.0,
+                cpu_peak_pct=20.0,
+                ram_avg_pct=40.0,
+                ram_peak_pct=45.0,
+                ram_peak_used_gb=58.3,
+                ram_total_gb=128.0,
+                gpu_detected=True,
+                gpu_name="NVIDIA GB10",
+                gpu_count=1,
+                gpu_util_avg_pct=50.0,
+                gpu_util_peak_pct=80.0,
+                gpu_mem_util_avg_pct=0.0,
+                vram_peak_used_mb=0.0,
+                vram_total_mb=0.0,
+                vram_peak_pct=0.0,
+                gpu_temp_peak_c=55.0,
+                gpu_power_avg_w=60.0,
+            )
+            from dataclasses import asdict
+            from ocr_benchmark.metrics import aggregate_model_metrics, evaluate_page
+
+            pm, _, _, _ = evaluate_page(
+                doc_id="doc_u1",
+                config_name="gov",
+                gt_raw="ทดสอบ",
+                pred_raw="ทดสอบ",
+                latency_ms=10.0,
+                success=True,
+            )
+            agg = aggregate_model_metrics(pages=[pm], total_inference_s=0.01)
+            written = save_leaderboard_and_report(
+                run_dir=tmp_path / "run_unified",
+                run_id="run_unified",
+                bench_config=bcfg,
+                manifest={"dataset_id": "ds", "total_human_verified_found": 1, "sample_size": 1},
+                model_results=[
+                    {
+                        "model": {"name": "qwen36-35b-a3b-vlm", "display_name": "Qwen3.6"},
+                        "metrics": asdict(agg),
+                        "system": asdict(unified_sys),
+                        "bottleneck": asdict(
+                            BottleneckDiagnosis(
+                                primary_bottleneck="Healthy",
+                                severity="low",
+                                explanation="OK",
+                                recommendations=[],
+                            )
+                        ),
+                        "commit": {"commit_id": "c1", "git_head": "abc"},
+                        "diff_images_dir": "d",
+                        "worst_10_dir": "w",
+                    }
+                ],
+            )
+            report_txt = written["report_md"].read_text(encoding="utf-8")
+            self.assertIn("58.3 GB Unified", report_txt)
+            self.assertNotIn("0.0 GB VRAM", report_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,7 +75,12 @@ RUN set -eux; \
     pip install docling "python-bidi!=0.5.0" easyocr; \
     if [ "$ENABLE_SPARK_GPU_PADDLE" = "true" ] && [ -n "$SPARK_PADDLE_WHEEL_URL" ] && [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
       pip install "$SPARK_PADDLE_WHEEL_URL"; \
+    elif [ "${TARGETARCH:-arm64}" = "arm64" ]; then \
+      pip install paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/ || true; \
+    else \
+      pip install paddlepaddle || true; \
     fi; \
+    pip install paddle2onnx || true; \
     pip install "paddleocr[doc-parser]>=3.0.0"; \
     if [ "$SYS_TORCH_OK" = "1" ]; then \
       rm -rf /opt/ocr-venv/lib/python*/site-packages/torch \
@@ -95,7 +100,7 @@ except ImportError: \
         (p.parent / 'algorithm.py').write_text('from bidi import get_display\n', encoding='utf-8')"; \
     chmod -R a+rX /opt/ocr-venv
 
-RUN python3 -c "import cv2, torch, torchvision, pytesseract, onnxruntime, docling, easyocr, paddleocr; from torchvision.ops import nms; from docling.document_converter import DocumentConverter; print('Verified ocr-pipelines-spark imports OK! CUDA:', torch.cuda.is_available())"
+RUN python3 -c "import cv2, torch, torchvision, pytesseract, onnxruntime, docling, easyocr, paddleocr; from torchvision.ops import nms; from docling.document_converter import DocumentConverter; from paddleocr import PPStructureV3; print('Verified ocr-pipelines-spark imports OK! CUDA:', torch.cuda.is_available())"
 
 RUN mkdir -p /tmp/.cache && chmod 1777 /tmp/.cache
 

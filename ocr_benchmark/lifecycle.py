@@ -41,8 +41,9 @@ def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
     paddle_dir = cache_dir / "paddlex"
     easyocr_dir = cache_dir / "easyocr"
     torch_dir = cache_dir / "torch"
+    inductor_dir = torch_dir / "inductor"
     tess_dir = cache_dir / "tessdata"
-    for d in (hf_dir, paddle_dir, easyocr_dir, torch_dir, tess_dir):
+    for d in (hf_dir, paddle_dir, easyocr_dir, torch_dir, inductor_dir, tess_dir):
         d.mkdir(parents=True, exist_ok=True)
     return {
         "HF_HOME": str(hf_dir),
@@ -54,6 +55,7 @@ def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
         "FLAGS_use_mkldnn": "0",
         "EASYOCR_MODULE_PATH": str(easyocr_dir),
         "TORCH_HOME": str(torch_dir),
+        "TORCHINDUCTOR_CACHE_DIR": str(inductor_dir),
         "TESSDATA_PREFIX": str(tess_dir),
     }
 

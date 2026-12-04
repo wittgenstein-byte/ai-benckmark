@@ -181,10 +181,11 @@
         "min_free_mem_gb_for_bf16": 76
       },
       "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, translate, explain, or omit dotted lines, numbers, or headers.",
-      "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim.",
+      "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim. Format any tables as HTML <table>...</table> or Markdown tables preserving row and column structure.",
       "temperature": 0.0,
       "max_tokens": 8192,
-      "concurrency": 6,
+      "concurrency": 4,
+      "request_timeout_s": 600.0,
       "extra_body": {
         "chat_template_kwargs": {
           "enable_thinking": false
@@ -213,7 +214,7 @@
       "hf_repo_id": "",
       "revision": "main",
       "container_group": "ocr-pipelines",
-      "concurrency": 4,
+      "concurrency": 1,
       "engine_options": {
         "pipeline": "pp_structurev3",
         "use_table_recognition": true,
@@ -222,7 +223,7 @@
         "alt_devocr_det_model": "PP-OCRv6_tiny_det",
         "max_side": 1280,
         "use_gpu": false,
-        "cpu_threads": 4
+        "cpu_threads": 8
       },
       "purge_after_run": true
     },
@@ -259,10 +260,11 @@
         "min_free_mem_gb_for_bf16": 60
       },
       "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, explain, or omit any text.",
-      "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim.",
+      "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim. Format any tables as HTML <table>...</table> or Markdown tables preserving row and column structure.",
       "temperature": 0.0,
       "max_tokens": 8192,
       "concurrency": 1,
+      "request_timeout_s": 600.0,
       "extra_body": {
         "repetition_penalty": 1.05,
         "chat_template_kwargs": {

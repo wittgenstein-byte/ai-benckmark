@@ -80,6 +80,32 @@ def _parse_float(value: str) -> float | None:
         return None
 
 
+def _query_compute_apps_vram_mb(nvidia_smi_bin: str) -> float:
+    """Fallback per-process GPU memory sum for Unified Memory GPUs (e.g. DGX Spark GB10)."""
+    try:
+        proc = subprocess.run(
+            [
+                nvidia_smi_bin,
+                "--query-compute-apps=used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return 0.0
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return 0.0
+    total_mb = 0.0
+    for line in proc.stdout.strip().splitlines():
+        val = _parse_float(line)
+        if val is not None and val > 0.0:
+            total_mb += val
+    return total_mb
+
+
 def _query_nvidia_smi(nvidia_smi_bin: str) -> list[GpuSample]:
     cmd = [
         nvidia_smi_bin,
@@ -113,6 +139,8 @@ def _query_nvidia_smi(nvidia_smi_bin: str) -> list[GpuSample]:
         vram_total = _parse_float(parts[5]) or 0.0
         temp_c = _parse_float(parts[6]) if len(parts) > 6 else None
         power_w = _parse_float(parts[7]) if len(parts) > 7 else None
+        if vram_used <= 0.0:
+            vram_used = _query_compute_apps_vram_mb(nvidia_smi_bin)
         gpus.append(
             GpuSample(
                 index=idx,

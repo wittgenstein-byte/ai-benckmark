@@ -98,6 +98,11 @@ async def run_single_model(
             )
 
         # 3. Warmup (excluded from metrics & timing)
+        effective_timeout_s = (
+            float(spec.request_timeout_s)
+            if spec.request_timeout_s is not None
+            else float(bench_config.request_timeout_s)
+        )
         pending_samples = [s for s in samples if s.doc_id not in records_by_doc]
         if bench_config.warmup_pages > 0 and pending_samples:
             _emit("warmup", completed_pages=len(records_by_doc), total_pages=total_pages)
@@ -105,7 +110,7 @@ async def run_single_model(
                 await engine.predict_page(
                     Path(ws.image_path),
                     spec,
-                    timeout_s=bench_config.request_timeout_s,
+                    timeout_s=effective_timeout_s,
                     ground_truth_hint=ws.ground_truth,
                 )
 
@@ -128,7 +133,7 @@ async def run_single_model(
                 pred = await engine.predict_page(
                     Path(sample.image_path),
                     spec,
-                    timeout_s=bench_config.request_timeout_s,
+                    timeout_s=effective_timeout_s,
                     ground_truth_hint=sample.ground_truth,
                 )
                 page_m, gt_norm, pred_norm, _ = evaluate_page(

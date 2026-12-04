@@ -48,6 +48,7 @@ class OCRModelSpec:
     temperature: float = 0.0
     max_tokens: int = 8192
     concurrency: int = 4
+    request_timeout_s: float | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
     engine_options: dict[str, Any] = field(default_factory=dict)
     purge_after_run: bool = True
@@ -71,6 +72,11 @@ class OCRModelSpec:
             temperature=float(expanded.get("temperature", 0.0)),
             max_tokens=int(expanded.get("max_tokens", 8192)),
             concurrency=max(1, int(expanded.get("concurrency", 4))),
+            request_timeout_s=(
+                float(expanded["request_timeout_s"])
+                if expanded.get("request_timeout_s") is not None
+                else None
+            ),
             extra_body=dict(expanded.get("extra_body", {})),
             engine_options=dict(expanded.get("engine_options", {})),
             purge_after_run=bool(expanded.get("purge_after_run", True)),

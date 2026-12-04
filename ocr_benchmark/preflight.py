@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 import re
 import shutil
@@ -81,9 +82,34 @@ def _probe_local_engine(engine_type: str) -> dict[str, Any]:
     if engine_type == "paddleocr_v5_thai":
         try:
             import paddleocr  # type: ignore  # noqa: F401
-            return {"ok": True, "detail": "paddleocr importable"}
         except Exception as exc:
             return {"ok": False, "detail": f"paddleocr missing: {exc}"}
+
+        if getattr(paddleocr, "PPStructureV3", None) is None:
+            return {
+                "ok": False,
+                "detail": 'PPStructureV3 missing — install `pip install "paddleocr[doc-parser]>=3.0.0"` and rebuild ocr-pipelines-spark',
+            }
+
+        missing_mods: list[str] = []
+        for mod in ("paddlex", "bs4", "lxml"):
+            if importlib.util.find_spec(mod) is None:
+                missing_mods.append(mod)
+        if missing_mods:
+            return {
+                "ok": False,
+                "detail": (
+                    f"doc-parser dependencies missing ({', '.join(missing_mods)}) — "
+                    'install `pip install "paddleocr[doc-parser]>=3.0.0"` and rebuild ocr-pipelines-spark'
+                ),
+            }
+
+        has_paddle = importlib.util.find_spec("paddle") is not None
+        has_ort = importlib.util.find_spec("onnxruntime") is not None
+        if not has_paddle and not has_ort:
+            return {"ok": False, "detail": "neither paddlepaddle nor onnxruntime is installed"}
+        backend_note = "paddle" if has_paddle else "onnxruntime"
+        return {"ok": True, "detail": f"paddleocr + PPStructureV3 + doc-parser ready ({backend_note})"}
 
     return {"ok": True, "detail": f"{engine_type} ready"}
 

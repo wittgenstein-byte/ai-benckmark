@@ -106,7 +106,12 @@ def save_leaderboard_and_report(
         sys_sum = item["system"]
         ttft_str = f"{m['ttft_p95_ms']:.1f}" if m.get("ttft_p95_ms") is not None else "-"
         if sys_sum.get("gpu_detected"):
-            mem_str = f"{sys_sum.get('vram_peak_used_mb', 0.0) / 1024.0:.1f} GB VRAM"
+            vram_peak_mb = float(sys_sum.get("vram_peak_used_mb", 0.0) or 0.0)
+            vram_total_mb = float(sys_sum.get("vram_total_mb", 0.0) or 0.0)
+            if vram_peak_mb <= 0.0 and vram_total_mb <= 0.0:
+                mem_str = f"{sys_sum.get('ram_peak_used_gb', 0.0):.1f} GB Unified"
+            else:
+                mem_str = f"{vram_peak_mb / 1024.0:.1f} GB VRAM"
         else:
             mem_str = f"{sys_sum.get('ram_peak_used_gb', 0.0):.1f} GB RAM"
         purge_str = f"ลบแล้ว ({m['purged_freed_gb']:.2f} GB)" if m.get("weights_purged") else "คงไว้"

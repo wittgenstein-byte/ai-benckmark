@@ -39,10 +39,10 @@
 | 3 | `openthai-ocr-md-2.0` | **Document Parser VLM (0.63B)** — Fine-tune จาก Nemotron Parse สำหรับเอกสารไทย-อังกฤษ แปลงเป็น Markdown + HTML Table + BBox | `vLLM` (BF16) | `8` | `16384` / `8192` | `rev: v2.0.0`, `gpu_util: 0.25`, `max_num_seqs: 16`, `rep_penalty: 1.1`, `top_k: 1` |
 | 4 | `openthai-ocr-md-2.1` | **Document Parser VLM (0.63B v2.1)** — รุ่นอัปเกรดของ OpenThai OCR Markdown รองรับตารางซับซ้อนและภาพถ่ายเอกสาร | `vLLM` (BF16) | `8` | `16384` / `8192` | `iapp/OpenThai2.1-OCR-Markdown-20261118`, `gpu_util: 0.25`, `max_num_seqs: 16` |
 | 5 | `typhoon-ocr-2` | **Thai Layout & Document VLM (2B)** — เชี่ยวชาญการแยก Layout 13 ประเภท (header, title, table, formula, footer ฯลฯ) พร้อมพิกัด BBox | `vLLM` (BF16) | `4` | `40960` / `16384` | `gpu_util: 0.45`, `--mm-processor-kwargs '{"min_pixels": 2048, "max_pixels": 16777216}'`, `rep_penalty: 1.05`, `--enforce-eager`, `enable_thinking: false` |
-| 6 | `qwen36-35b-a3b-vlm` | **General Frontier MoE VLM (35B-A3B)** — โมเดลวิชันอเนกประสงค์ขนาดใหญ่ ความเข้าใจบริบทและตารางสูง | `vLLM` (BF16) | `6` | `16384` / `8192` | `gpu_util: 0.85` (auto-clamp ตาม RAM), `max_num_seqs: 16`, `min_free_mem: 76 GB` |
-| 7 | `docling-easyocr` | **Layout Pipeline + EasyOCR (`th+en`)** — ใช้ Docling `DocumentConverter` จัดโครงสร้างเอกสารและส่งออกเป็น Markdown | Python (`docling` + `easyocr`) | `1` | - | `use_gpu: true` (เปิด GPU อัตโนมัติเมื่อ `torch.cuda.is_available()`), serialize ด้วย `RLock` ป้องกัน PyTorch mega-cache/pipeline race |
-| 8 | `paddleocr-ppocrv5-thai` | **PP-StructureV3 + PP-TableMagic (`PP-OCRv5 Thai`)** — แยก Layout + General Table Recognition v2 (`HTML Table`) คู่กับ `PP-OCRv5_server_det` + `th_PP-OCRv5_mobile_rec` | PaddleOCR 3.x (ONNX/Paddle) | `4` | - | `pipeline: pp_structurev3`, `use_table_recognition: true`, ปิด orientation/unwarping |
-| 9 | `openthai2.0-qwen3.8-27b` | **Thai-Adapted Large VLM (27B)** — โมเดลวิชันขนาดใหญ่ที่ปรับจูนภาษาไทยและเอกสารเฉพาะทาง | `vLLM` (BF16) | `1` | `16384` / `8192` | `gpu_util: 0.65`, `max_num_seqs: 1`, `max_batched_tokens: 2048`, `rep_penalty: 1.05`, `--enforce-eager`, `min_free_mem: 60 GB` |
+| 6 | `qwen36-35b-a3b-vlm` | **General Frontier MoE VLM (35B-A3B)** — โมเดลวิชันอเนกประสงค์ขนาดใหญ่ ความเข้าใจบริบทและตารางสูง | `vLLM` (BF16) | `4` | `16384` / `8192` | `gpu_util: 0.85` (auto-clamp ตาม RAM), `max_num_seqs: 16`, `timeout: 600s`, `min_free_mem: 76 GB` |
+| 7 | `docling-easyocr` | **Layout Pipeline + EasyOCR (`th+en`)** — ใช้ Docling `DocumentConverter` จัดโครงสร้างเอกสารและส่งออกเป็น Markdown | Python (`docling` + `easyocr`) | `1` | - | `use_gpu: true` (เปิด GPU อัตโนมัติเมื่อ `torch.cuda.is_available()`), serialize ด้วย `RLock` + แยก `TORCHINDUCTOR_CACHE_DIR` |
+| 8 | `paddleocr-ppocrv5-thai` | **PP-StructureV3 + PP-TableMagic (`PP-OCRv5 Thai`)** — แยก Layout + General Table Recognition v2 (`HTML Table`) คู่กับ `PP-OCRv5_server_det` + `th_PP-OCRv5_mobile_rec` | PaddleOCR 3.x (ONNX/Paddle) | `1` | - | `pipeline: pp_structurev3`, `use_table_recognition: true`, `cpu_threads: 8`, ปิด orientation/unwarping |
+| 9 | `openthai2.0-qwen3.8-27b` | **Thai-Adapted Large VLM (27B)** — โมเดลวิชันขนาดใหญ่ที่ปรับจูนภาษาไทยและเอกสารเฉพาะทาง | `vLLM` (BF16) | `1` | `16384` / `8192` | `gpu_util: 0.65`, `max_num_seqs: 1`, `max_batched_tokens: 2048`, `rep_penalty: 1.05`, `timeout: 600s`, `--enforce-eager`, `min_free_mem: 60 GB` |
 
 > **หมายเหตุ**: ทุกโมเดลที่ใช้ VLM/LLM ตั้งค่า `temperature: 0.0` (Deterministic greedy decoding) และ `--limit-mm-per-prompt '{"image": 1}'`
 
@@ -63,7 +63,7 @@
    - ใช้ `repetition_penalty: 1.1`, `top_k: 1`, `skip_special_tokens: false` เพื่อให้ได้ทั้งข้อความ Markdown, ตาราง HTML และพิกัด `<x_...><y_...><class_...>`
 3. **กลุ่ม General / Thai VLMs (`vllm_vision`)**:
    - **Typhoon OCR 2**: ใช้ User Prompt ฉบับเต็มของ `typhoon-ai/typhoon-ocr2-2b` ให้สกัด Layout เป็น JSON object เดียว (`bbox`, `category` ใน 13 หมวดหมู่, `text`: `figure` เป็น `""`, `formula` เป็น LaTeX, `table` เป็น HTML, อื่นๆ เป็น Markdown, คงข้อความเดิมตามลำดับการอ่านจริง) พร้อม `repetition_penalty: 1.05`, `--mm-processor-kwargs` (`2048`–`16777216` px) และปิด thinking (`enable_thinking: false`)
-   - **Qwen3.6-35B-A3B & OpenThai 2.0 Qwen3.8-27B**: ใช้ System/User Prompt แบบ **Strict Verbatim OCR** กำชับให้อ่านทุกคำ ตัวเลข เครื่องหมายวรรคตอน และเซลล์ในตารางตามลำดับการอ่านจริง โดยห้ามสรุป แปล หรือละข้อความ พร้อมปิด thinking (`enable_thinking: false`)
+   - **Qwen3.6-35B-A3B & OpenThai 2.0 Qwen3.8-27B**: ใช้ System/User Prompt แบบ **Strict Verbatim OCR** กำชับให้อ่านทุกคำ ตัวเลข เครื่องหมายวรรคตอน และเซลล์ในตารางตามลำดับการอ่านจริง โดยสั่งจัดรูปแบบตารางเป็น HTML `<table>...</table>` หรือ Markdown table เพื่อคงโครงสร้างแถว/คอลัมน์, ห้ามสรุป แปล หรือละข้อความ, ปิด thinking (`enable_thinking: false`), และตั้ง per-model `request_timeout_s: 600.0` วินาที/หน้า
 
 ---
 
@@ -109,7 +109,7 @@
 ### แกนความเร็วและทรัพยากร (Speed & Resource Efficiency)
 - **Per-page Latency (รายงานเฉพาะ `p95`)**: `latency_p95_ms` / `latency_p95_s` ต่อหน้า และ `ttft_p95_ms` (Time-to-First-Token สำหรับ VLM แบบ streaming)
 - **Throughput**: `pages_per_min`, `pages_per_day`, และ `avg_decode_tps` (tokens/sec)
-- **Resource & Storage**: Peak RAM/VRAM ที่ใช้งานจริง, เวลาโหลด weights (`pull_time_s`), เวลาพร้อมเสิร์ฟ (`load_ready_time_s`), และพื้นที่ดิสก์ที่ลบคืนหลังจบโมเดล (`purged_freed_gb`)
+- **Resource & Storage**: Peak RAM/VRAM ที่ใช้งานจริง (รองรับการอ่านค่า per-process compute apps และแสดง `GB Unified` สำหรับสถาปัตยกรรม Unified Memory อย่าง GB10), เวลาโหลด weights (`pull_time_s`), เวลาพร้อมเสิร์ฟ (`load_ready_time_s`), และพื้นที่ดิสก์ที่ลบคืนหลังจบโมเดล (`purged_freed_gb`)
 
 ### กติกาตัวหารสำหรับหน้า Timeout/Error, JSON ขาดท้าย และหน้าข้อความว่าง
 อ้างอิงจาก `evaluate_page` และ `aggregate_model_metrics` ใน [metrics.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/metrics.py):
