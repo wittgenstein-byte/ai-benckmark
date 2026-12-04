@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 
+from rapidfuzz.distance import Levenshtein
+
 from ocr_benchmark.normalize import (
     _UNWRAP_1ARG_START_RE,
     clean_latex_inline_markup,
@@ -754,7 +756,10 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         )
 
     if not phys_rows:
-        return ParsedTable(rows=[], source_format="latex", is_valid=False, validation_notes=notes + ["empty_table"])
+        return validate_table_grid(
+            [], source_format="latex", parse_ok=False, declared_cols=declared_cols,
+            base_notes=notes + ["empty_table"],
+        )
 
     # Group physical rows into logical rows (merging wrapped multi-line sub-rows)
     logical_groups: list[list[_PhysicalLaTeXRow]] = []
@@ -1232,31 +1237,7 @@ def flatten_tables_in_text(raw_text: str, mode: str = "row_major", join_mode: st
 
 
 def _fast_edit_distance(a: str, b: str) -> int:
-    if a == b:
-        return 0
-    try:
-        from rapidfuzz.distance import Levenshtein  # type: ignore
-
-        return int(Levenshtein.distance(a, b))
-    except ImportError:
-        pass
-    if not a:
-        return len(b)
-    if not b:
-        return len(a)
-    if len(a) * len(b) > 2_000_000:
-        import difflib
-
-        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
-        return int((1.0 - sm.ratio()) * max(len(a), len(b)))
-    row = list(range(len(b) + 1))
-    for i, ch_a in enumerate(a, 1):
-        prev = row
-        row = [i]
-        for j, ch_b in enumerate(b, 1):
-            cost = 0 if ch_a == ch_b else 1
-            row.append(min(row[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
-    return row[-1]
+    return Levenshtein.distance(a, b)
 
 
 def flatten_document_for_eval(pred_raw: str, gt_norm: str | None = None) -> tuple[str, str]:

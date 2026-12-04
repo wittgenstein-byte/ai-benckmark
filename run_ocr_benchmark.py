@@ -207,10 +207,12 @@ def main(argv: list[str] | None = None) -> int:
         for item in summary["results"]:
             m = item["metrics"]
             teds_s = f"{m['avg_teds'] * 100:5.1f}%" if m.get("avg_teds") is not None else "  N/A "
+            render_pct = m.get("table_render_pct")
+            render_s = f"{render_pct:.1f}%" if render_pct is not None else "-"
             print(
                 f"  - {item['model']['name']:24s} | Acc: {m['char_accuracy_pct']:6.2f}% | "
                 f"CER: {m['micro_cer'] * 100:5.2f}% | WordF1: {float(m.get('micro_word_f1', 0.0)) * 100:5.2f}% | "
-                f"TEDS: {teds_s} | p95: {m['latency_p95_ms']:7.1f} ms"
+                f"TEDS: {teds_s} | Render%: {render_s} | p95: {m['latency_p95_ms']:7.1f} ms"
             )
         print(f"Report: {summary['written'].get('report_md')}")
         return 0
@@ -254,9 +256,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n=== OCR Benchmark Complete: {summary['run_id']} ({summary['sample_size']} pages) ===")
     for item in summary["results"]:
         m = item["metrics"]
+        render_pct = m.get("table_render_pct")
+        render_s = f"{render_pct:.1f}%" if render_pct is not None else "-"
         print(
             f"  - {item['model']['name']:24s} | Acc: {m['char_accuracy_pct']:6.2f}% | "
-            f"CER: {m['micro_cer'] * 100:5.2f}% | p95: {m['latency_p95_ms']:7.1f} ms | "
+            f"CER: {m['micro_cer'] * 100:5.2f}% | Render%: {render_s} | p95: {m['latency_p95_ms']:7.1f} ms | "
             f"Pages/day: {m['pages_per_day']:9,.0f} | Purged: {m['weights_purged']}"
         )
     print(f"Report: {summary['written'].get('report_md')}")

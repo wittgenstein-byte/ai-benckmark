@@ -83,7 +83,8 @@
 2. **ยุบตาราง (LaTeX / HTML / Markdown Table Flattening)**:
    - ถอดคำสั่ง LaTeX (`\textbf{}`, `\multicolumn`, `\multirow`, `\hline`, math `$...$` ฯลฯ) และ HTML tags
    - เชื่อมบรรทัดย่อยภายในเซลล์เดียวกันไม่ให้ขาดคำ
-   - ใช้ **Adaptive Grid Order** เลือกลำดับการอ่านตาราง (`row_major` เทียบ `col_major`) ที่สอดคล้องกับ Ground Truth ของหน้านั้นที่สุด เพื่อไม่ให้โมเดลที่อ่านตารางถูกเนื้อหาถูกปรับตกเพราะทิศทางอ่านคอลัมน์ต่างกัน
+   - **Adaptive Grid Order** เปรียบเทียบข้อความทั้งหน้าจากการอ่านตารางตามแถว (`row_major`), ตามคอลัมน์ (`col_major`) และแบบอ่านหัวตารางก่อนแล้วตามคอลัมน์ (`header_col_major`) รวมถึงตัวเลือกที่เชื่อมข้อความในเซลล์ด้วยช่องว่างแล้วอ่านตามแถว จากนั้นเลือกข้อความที่มี Levenshtein distance ด้วย RapidFuzz ต่ำที่สุดเมื่อเทียบกับ Ground Truth ของหน้านั้น
+   - การใช้ Ground Truth เลือกลำดับช่วยลดผลของความต่างด้านทิศทางการอ่านเมื่อโมเดลอ่านเนื้อหาในเซลล์ได้ครบ ค่า CER ที่ได้จึงเป็น **optimistic bound** สำหรับโมเดลที่สร้างตาราง ภายใต้ชุดลำดับที่ทดลอง ลำดับที่เลือกใช้เฉพาะ Track 1 ส่วน Track 2 ตรวจโครงสร้างจากตารางที่โมเดลส่งออกโดยตรง
 3. **ปรับมาตรฐานอักขระไทย (Thai Unicode Canonicalization)**:
    - แปลงเป็น **Unicode NFC**
    - รวมสระอำที่ถูกแยก (`\u0e4d\u0e32` → `\u0e33`)
@@ -98,17 +99,18 @@
 ### แกนที่ 1: ความแม่นยำการอ่านข้อความ (Text Recognition Accuracy)
 - **Micro CER (%)**: $\frac{\sum \text{char\_edits}}{\max(\sum \text{gt\_chars}, 1)} \times 100$ (วัดระดับ corpus รวมทั้ง 100 หน้า) และ **Raw CER (%)** (เทียบก่อน strip markup)
 - **Char Accuracy (%)**: $\max\left(0, 1 - \frac{\sum \text{char\_edits}}{\max(\sum \text{gt\_chars}, \sum \text{pred\_chars}, 1)}\right) \times 100$
-- **Micro Thai WER (%)** และ **Word F1 (%)**: ตัดคำภาษาไทยด้วย `pythainlp.tokenize.word_tokenize(..., engine="newmm")` (หากไม่มี PyThaiNLP จะใช้ syllable regex fallback) แล้วคำนวณ Word Levenshtein distance และ Order-invariant Word Multiset F1
+- **Micro Thai WER (%)** และ **Word F1 (%)** คำนวณจากคำที่ตัดด้วย `pythainlp.tokenize.word_tokenize(..., engine="newmm")` โดยใช้ Word Levenshtein distance จาก RapidFuzz และ Word Multiset F1 ที่ไม่ขึ้นกับลำดับคำ เวอร์ชันทั้งสองแพ็กเกจถูกล็อกใน `requirements.txt` และบันทึกพร้อมเวลาสร้างรายงานแบบ UTC ใน `leaderboard.json` ภายใต้ `metadata` ทุกครั้งที่เขียนผล การประเมินซ้ำเฉพาะบางโมเดลอาจเก็บผลเดิมของโมเดลอื่นไว้ในไฟล์เดียวกัน
 - **การแยกข้อความตกหล่นจริง (`True Deletions`) ออกจากข้อความสลับตำแหน่ง (`Relocated Chars`)**: ใช้ 4-gram index จับคู่ท่อนข้อความที่ `delete` กับ `insert` เพื่อแยกกรณีโมเดลอ่านข้อความครบแต่เรียงลำดับ block ต่างจาก GT ออกจากการตกหล่นจริง
 - **Completeness Ratio & Recall Warning**: สัดส่วนความยาว `pred_chars / gt_chars` พร้อมธงเตือนเมื่อ `completeness < 0.85` (สำหรับหน้าที่ `gt_chars >= 20`)
 
 ### แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy)
 - **TEDS (%)** และ **TEDS-Struct (%)**: คำนวณ Zhang-Shasha Tree Edit Distance จาก **ผลดิบที่โมเดลสร้างออกมาโดยตรง (ห้าม pre-normalize หรือเติมช่องว่างก่อนคำนวณ)** เพื่อลงโทษโครงสร้างที่เพี้ยนตามสัดส่วนจริง เฉพาะหน้าที่มีตารางใน Ground Truth (หาก Ground Truth เป็นข้อความแบน จะแสดง `N/A`)
 - **Unified 2D Grid Validation Across Formats (HTML / LaTeX / Markdown)**: แปลงตารางทุกฟอร์แมตเข้าสู่โมเดลกริด 2 มิติเดียวกันโดยกระจาย `colspan` / `rowspan` ให้ครบ และแยกวัด 4 ระดับ (แถวที่ล้นความกว้างเป้าหมายจะถูกติด flag `row_overflow` โดยไม่เติมช่องให้เงียบๆ):
-  - **`Parse%`**: ไวยากรณ์/แท็กเปิด-ปิดครบ (`<table>...</table>`, `\begin{tabular}...\end{tabular}`, Markdown pipe/separator) และ parse แถวได้
-  - **`Render%`**: ผ่าน `Parse%` และไม่มีแถวไหนล้นเกิน `target_cols` หรือ `span_collision` (`target_cols` ของ LaTeX ใช้จำนวนคอลัมน์จาก column spec เช่น `{|c|p{6cm}|c|}`, HTML ใช้ `<colgroup>`/`<col>` หรือความกว้างฐานนิยมที่มีหัวตารางร่วมพิจารณา)
-  - **`Grid-strict%`**: ผ่าน `Render%` และทุกแถวมีขนาดกริดหลังกระจาย span ตรง `target_cols` สมบูรณ์ ไม่มีช่องขาด (`row_underflow`) หรือ `rowspan` ค้างเกินแถวล่าง
-  - **`RowCons (%)`**: สัดส่วนเฉลี่ยต่อเนื่องของแถวที่ความกว้างหลังกระจาย span ตรง `target_cols` พอดี (ช่วยแยกโมเดลที่เพี้ยนแค่ 1 แถวออกจากโมเดลที่พังทั้งตาราง)
+  - **`Valid%` / `Parse%`** (`table_parse_validity_pct` / `table_parse_pct`) วัดสัดส่วนตารางที่ผ่านตัวแยกตามฟอร์แมตและได้อย่างน้อยหนึ่งแถว ตาราง LaTeX ที่ว่างจะได้ 0% แม้คำสั่งเปิดและปิดครบ ค่านี้ใช้ดูรายละเอียดการ parse
+  - **`Render%`** วัดสัดส่วนตารางที่ parse ผ่าน มีความกว้างเป้าหมาย (`target_cols`) และไม่มีแถวล้นหรือเซลล์จาก span ทับกัน LaTeX ใช้ column spec เมื่อระบุได้ ส่วน HTML ใช้ `<colgroup>` / `<col>` เมื่อมี ตัวตรวจกริดใช้ความกว้างของแถวเพื่ออนุมานค่าเมื่อไม่มีการระบุ ค่านี้แสดงในตารางสรุปหลัก
+  - **`Grid-strict%`** วัดสัดส่วนตารางที่ผ่าน Render และเติมกริดครบตามความกว้างเป้าหมายทุกแถวหลังขยาย span โดยไม่มี `rowspan` ยื่นเกินแถวสุดท้าย
+  - **`RowCons%`** วัดสัดส่วนแถวที่เติมความกว้างเป้าหมายได้พอดีและไม่มี span ทับกันในแต่ละตาราง แล้วเฉลี่ยโดยให้น้ำหนักเท่ากันต่อตาราง ตารางที่ parse ไม่ผ่านมีค่า 0%
+- **ตัวหารของคะแนนกริด** คือจำนวนตารางที่ตรวจพบในผลลัพธ์ของแต่ละโมเดล รวมบล็อกตารางที่ parse ไม่ผ่าน หากโมเดลส่งเฉพาะข้อความ เช่น Tesseract ค่า Parse, Render, Grid-strict และ RowCons จะแสดง `-` และมีค่า `null` ใน JSON คะแนนกริดคำนวณแยกต่อโมเดล หากหน้าเดียวกันมีตารางใน GT การไม่ส่งตารางยังได้ TEDS เป็น 0 เพื่อสะท้อนโครงสร้างที่ขาดไป ส่วนหน้า GT แบบข้อความล้วนจะมี TEDS เป็น `N/A`
 - **หมายเหตุสำหรับงานปลายน้ำ (`to_dataframe_grid`)**: การปรับขนาดกริดให้เป็นสี่เหลี่ยมผืนผ้าพร้อม metadata แถวล้น ใช้เฉพาะตอนส่งออกเข้า DataFrame/Excel เท่านั้น ไม่นำมาปนใน `TEDS` หรือ `Grid-strict%`
 
 ### แกนความเร็วและทรัพยากร (Speed & Resource Efficiency)
@@ -121,12 +123,12 @@
 
 1. **หน้า Timeout / Error (`success = False`)**:
    - **Track 1 (`Micro CER`, `Thai WER`, `Char Acc`, `Word F1`)**: **นับรวมในตัวหารทั้งหมด (`pages`)** โดยบังคับ `pred_norm = ""` ทำให้ `char_edits = len(gt_norm)`, `true_deletions = len(gt_norm)`, `word_edits = len(gt_tokens)`, `completeness_ratio = 0.0` (เมื่อ `gt_chars > 0`) และติดธง `recall_warning = True`
-   - **Track 2 (`TEDS` / `Table Parse Validity`)**: หากหน้านั้น GT มีตาราง (`has_gt_table = True`) จะตั้ง `pred_tables = []` ได้ `teds = 0.0` และ **นับเข้าตัวหาร `gt_table_pages`** ส่วน `Table Parse Validity (%)` **ไม่นับ** เข้าตัวหาร `pages_with_pred_tables` (เพราะ `pred_table_count = 0`)
+   - **Track 2** หากหน้านั้น GT มีตาราง จะได้ `teds = 0.0` และนับใน `gt_table_pages` ส่วนคะแนนกริดใช้ตัวหารเป็นจำนวนตารางจากผลลัพธ์ จึงไม่มีตารางจากหน้านี้เข้าร่วมคำนวณ
    - **Speed & Latency**: `latency_p95_ms`, `ttft_p95_ms`, `avg_decode_tps` คำนวณจากเฉพาะหน้าที่สำเร็จ (`succeeded`) ยกเว้นกรณีล้มเหลวทุกหน้าจึงใช้ `pages`; ส่วน `pages_per_min` / `pages_per_day` ใช้ `len(succeeded) / total_inference_s` (ตัวเศษนับเฉพาะหน้าที่สำเร็จ แต่ตัวหารรวมเวลาจริงที่เสียไปกับหน้า timeout ด้วย)
 2. **หน้า JSON ขาด / ตัดท้าย (เช่น ชน `max_tokens`)**:
    - หากตอบกลับมาก่อน timeout ถือเป็น `success = True` และเข้าตัวหารทุกตัวเหมือนหน้าปกติ โดยข้อความส่วนที่หายไปหลังจุดตัดจะถูกนับเป็น `true_deletions` และลด `completeness_ratio` ลง
 3. **หน้าคืนข้อความว่าง (`pred_raw = ""` หรือถูก strip จน `pred_norm = ""`)**:
-   - ถือเป็น `success = True` (ถ้าไม่ error/timeout) จึง **นับเข้าตัวหารทั้ง Track 1, Track 2, `latency_p95_ms` และตัวเศษของ `pages_per_min`** (ถ้า `gt_chars > 0` จะได้ `cer = 100%` / `completeness = 0.0`; ถ้า `gt_chars == 0` จะได้ `cer = 0%`, `completeness = 1.0`)
+   - เมื่อไม่มี error/timeout หน้านี้เป็น `success = True` และนับใน Track 1, `latency_p95_ms` และตัวเศษของ `pages_per_min` หาก `gt_chars > 0` จะได้ `cer = 100%` และ `completeness = 0.0` หาก `gt_chars == 0` จะได้ `cer = 0%` และ `completeness = 1.0` สำหรับ Track 2 เงื่อนไขของ TEDS ขึ้นกับ GT และคะแนนกริดขึ้นกับจำนวนบล็อกตารางที่ตรวจพบในผลดิบ
 
 ### การแสดงผล Visual Diff และ Document Overlay
 - **Diff PNG / HTML** ([visualizer.py](file:///c:/Users/narawit.s/dev/benchmark/ocr_benchmark/visualizer.py)): ใช้ฟอนต์ที่รองรับทั้งไทยและอังกฤษ (`Loma.otf` / `Waree.ttf` / `Garuda.ttf`) เป็นลำดับแรก และแบ่งท่อนข้อความตามคลัสเตอร์อักขระเพื่อไม่ให้ตัดผ่ากลางสระหรือวรรณยุกต์ไทย

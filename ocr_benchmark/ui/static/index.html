@@ -248,7 +248,8 @@
           <th class="num">ตกหล่นจริง</th>
           <th class="num">สลับตำแหน่ง</th>
           <th class="num">อ่านเพี้ยน (Sub)</th>
-          <th class="num">TEDS / Table Valid</th>
+          <th class="num">TEDS (%)</th>
+          <th class="num">Render%</th>
           <th class="num">Latency p95 (ms)</th>
           <th class="num">TTFT p95 (ms)</th>
           <th class="num">Pages / Min</th>
@@ -428,12 +429,11 @@ async function loadLeaderboard() {
     const wordF1 = ((m.micro_word_f1 ?? 0) * 100).toFixed(2);
     const trueDel = m.total_true_deletions ?? m.total_deletions;
     const relocCh = m.total_relocated_chars ?? 0;
-    const strictPart = m.table_grid_strict_pct != null
-      ? ` <small style="color:var(--muted)">(Strict ${m.table_grid_strict_pct.toFixed(0)}% / RowCons ${(m.table_row_consistency_pct ?? 0).toFixed(0)}%)</small>`
+    const tedsTxt = m.avg_teds != null ? `${(m.avg_teds * 100).toFixed(1)}%` : 'N/A';
+    const renderTxt = m.table_render_pct != null ? `${m.table_render_pct.toFixed(1)}%` : '-';
+    const gridDetails = m.table_grid_strict_pct != null && m.table_row_consistency_pct != null
+      ? ` <small style="color:var(--muted)">(Strict ${m.table_grid_strict_pct.toFixed(0)}% / RowCons ${m.table_row_consistency_pct.toFixed(0)}%)</small>`
       : '';
-    const tedsTxt = m.avg_teds != null
-      ? `${(m.avg_teds * 100).toFixed(1)}% TEDS${strictPart}`
-      : (m.table_parse_validity_pct != null ? `N/A (Parse ${m.table_parse_validity_pct.toFixed(0)}%${strictPart})` : 'N/A (Flat GT)');
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${idx + 1}</td>
@@ -446,6 +446,7 @@ async function loadLeaderboard() {
       <td class="num">${relocCh}</td>
       <td class="num">${m.total_substitutions}</td>
       <td class="num">${tedsTxt}</td>
+      <td class="num">${renderTxt}${gridDetails}</td>
       <td class="num"><strong>${m.latency_p95_ms.toFixed(1)}</strong></td>
       <td class="num">${m.ttft_p95_ms != null ? m.ttft_p95_ms.toFixed(1) : '-'}</td>
       <td class="num">${m.pages_per_min.toFixed(1)}</td>

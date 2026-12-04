@@ -5,10 +5,11 @@ from __future__ import annotations
 import difflib
 import math
 import random
-import re
 from collections import Counter
 from dataclasses import dataclass, fields
 from typing import Any
+
+from rapidfuzz.distance import Levenshtein
 
 from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.table_parser import (
@@ -18,9 +19,6 @@ from ocr_benchmark.table_parser import (
 )
 
 Opcode = tuple[str, int, int, int, int]
-
-_TOKEN_FALLBACK_RE = re.compile(r"[\u0e00-\u0e7f]+|[A-Za-z0-9]+|[^\s]")
-_THAI_SYLLABLE_SPLIT_RE = re.compile(r"(?=[\u0e40-\u0e44])")
 
 
 def percentile_95(values: list[float]) -> float:
@@ -37,76 +35,6 @@ def percentile_95(values: list[float]) -> float:
         return s[lo]
     frac = rank - lo
     return s[lo] + frac * (s[hi] - s[lo])
-
-
-def _dp_levenshtein_distance_only(left: str | list[str], right: str | list[str]) -> int:
-    if left == right:
-        return 0
-    if not left:
-        return len(right)
-    if not right:
-        return len(left)
-    row = list(range(len(right) + 1))
-    for i, a in enumerate(left, 1):
-        prev = row
-        row = [i]
-        for j, b in enumerate(right, 1):
-            cost = 0 if a == b else 1
-            row.append(min(row[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
-    return row[-1]
-
-
-def _dp_levenshtein_opcodes(gt: str, pred: str) -> list[Opcode]:
-    """Exact character-level Levenshtein opcodes in pure Python."""
-    n, m = len(gt), len(pred)
-    if n == 0 and m == 0:
-        return []
-    if n == 0:
-        return [("insert", 0, 0, 0, m)]
-    if m == 0:
-        return [("delete", 0, n, 0, 0)]
-
-    dp = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        dp[i][0] = i
-    for j in range(1, m + 1):
-        dp[0][j] = j
-
-    for i in range(1, n + 1):
-        ch_a = gt[i - 1]
-        row = dp[i]
-        prev = dp[i - 1]
-        for j in range(1, m + 1):
-            cost = 0 if ch_a == pred[j - 1] else 1
-            row[j] = min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + cost)
-
-    raw_ops: list[tuple[str, int, int, int, int]] = []
-    i, j = n, m
-    while i > 0 or j > 0:
-        if i > 0 and j > 0:
-            cost = 0 if gt[i - 1] == pred[j - 1] else 1
-            if dp[i][j] == dp[i - 1][j - 1] + cost:
-                tag = "equal" if cost == 0 else "replace"
-                raw_ops.append((tag, i - 1, i, j - 1, j))
-                i -= 1
-                j -= 1
-                continue
-        if i > 0 and dp[i][j] == dp[i - 1][j] + 1:
-            raw_ops.append(("delete", i - 1, i, j, j))
-            i -= 1
-        else:
-            raw_ops.append(("insert", i, i, j - 1, j))
-            j -= 1
-
-    raw_ops.reverse()
-    merged: list[Opcode] = []
-    for tag, i1, i2, j1, j2 in raw_ops:
-        if merged and merged[-1][0] == tag and merged[-1][2] == i1 and merged[-1][4] == j1:
-            prev_tag, pi1, _, pj1, _ = merged[-1]
-            merged[-1] = (prev_tag, pi1, i2, pj1, j2)
-        else:
-            merged.append((tag, i1, i2, j1, j2))
-    return merged
 
 
 def _opcodes_to_counts(opcodes: list[Opcode]) -> tuple[int, int, int, int]:
@@ -133,67 +61,28 @@ def _opcodes_to_counts(opcodes: list[Opcode]) -> tuple[int, int, int, int]:
 
 def char_edit_distance_and_opcodes(gt: str, pred: str) -> tuple[int, int, int, int, list[Opcode]]:
     """Compute exact character edit distance, error breakdown, and alignment opcodes."""
-    try:
-        from rapidfuzz.distance import Levenshtein  # type: ignore
-
-        raw_opcodes = Levenshtein.opcodes(gt, pred)
-        opcodes: list[Opcode] = [
-            (str(op.tag), int(op.src_start), int(op.src_end), int(op.dest_start), int(op.dest_end))
-            for op in raw_opcodes
-        ]
-        edits, deletions, insertions, substitutions = _opcodes_to_counts(opcodes)
-        return edits, deletions, insertions, substitutions, opcodes
-    except ImportError:
-        pass
-
-    if len(gt) * len(pred) <= 4_000_000:
-        opcodes = _dp_levenshtein_opcodes(gt, pred)
-        edits, deletions, insertions, substitutions = _opcodes_to_counts(opcodes)
-        return edits, deletions, insertions, substitutions, opcodes
-
-    # Fallback for huge strings when rapidfuzz is not installed:
-    # anchor exact matching blocks with SequenceMatcher and refine replace spans via DP.
-    matcher = difflib.SequenceMatcher(None, gt, pred, autojunk=False)
-    refined: list[Opcode] = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "replace" and (i2 - i1) * (j2 - j1) <= 1_000_000:
-            sub_ops = _dp_levenshtein_opcodes(gt[i1:i2], pred[j1:j2])
-            for stag, si1, si2, sj1, sj2 in sub_ops:
-                refined.append((stag, i1 + si1, i1 + si2, j1 + sj1, j1 + sj2))
-        else:
-            refined.append((tag, i1, i2, j1, j2))
-    edits, deletions, insertions, substitutions = _opcodes_to_counts(refined)
-    return edits, deletions, insertions, substitutions, refined
+    opcodes: list[Opcode] = [
+        (op.tag, op.src_start, op.src_end, op.dest_start, op.dest_end)
+        for op in Levenshtein.opcodes(gt, pred)
+    ]
+    edits, deletions, insertions, substitutions = _opcodes_to_counts(opcodes)
+    return edits, deletions, insertions, substitutions, opcodes
 
 
 def tokenize_thai_words(text: str) -> list[str]:
-    """Tokenize Thai and mixed-script text into words using PyThaiNLP when available."""
+    """Tokenize Thai and mixed-script text using PyThaiNLP's newmm engine."""
     if not text.strip():
         return []
-    try:
-        from pythainlp.tokenize import word_tokenize  # type: ignore
 
-        tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
-        return [tok for tok in tokens if tok.strip()]
-    except ImportError:
-        tokens: list[str] = []
-        for match in _TOKEN_FALLBACK_RE.findall(text):
-            if "\u0e00" <= match[0] <= "\u0e7f":
-                parts = [p for p in _THAI_SYLLABLE_SPLIT_RE.split(match) if p]
-                tokens.extend(parts)
-            else:
-                tokens.append(match)
-        return tokens
+    from pythainlp.tokenize import word_tokenize
+
+    tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
+    return [tok for tok in tokens if tok.strip()]
 
 
 def token_edit_distance(gt_tokens: list[str], pred_tokens: list[str]) -> int:
     """Compute word-level Levenshtein distance between token sequences."""
-    try:
-        from rapidfuzz.distance import Levenshtein  # type: ignore
-
-        return int(Levenshtein.distance(gt_tokens, pred_tokens))
-    except ImportError:
-        return _dp_levenshtein_distance_only(gt_tokens, pred_tokens)
+    return Levenshtein.distance(gt_tokens, pred_tokens)
 
 
 def multiset_f1_scores(gt_items: list[str], pred_items: list[str]) -> tuple[float, float, float]:
@@ -471,16 +360,7 @@ def evaluate_page(
 
     gt_raw_clean = normalize_thai_ocr_text(gt_raw, strip_markup=False)
     pred_raw_clean = normalize_thai_ocr_text(pred_raw, strip_markup=False) if success else ""
-    try:
-        from rapidfuzz.distance import Levenshtein  # type: ignore
-
-        raw_edits = int(Levenshtein.distance(gt_raw_clean, pred_raw_clean))
-    except ImportError:
-        raw_edits = (
-            _dp_levenshtein_distance_only(gt_raw_clean, pred_raw_clean)
-            if len(gt_raw_clean) * len(pred_raw_clean) <= 2_500_000
-            else edits
-        )
+    raw_edits = Levenshtein.distance(gt_raw_clean, pred_raw_clean)
 
     gt_len = len(gt_norm)
     pred_len = len(pred_norm)
@@ -633,7 +513,7 @@ def aggregate_model_metrics(
     else:
         micro_word_f1 = 0.0
 
-    # Track 2: Conditional TEDS & Table Parse Validity
+    # Track 2: TEDS over GT table pages and grid validity over predicted tables.
     teds_pages = [p for p in pages if p.teds is not None]
     gt_table_pages = len(teds_pages)
     avg_teds = (sum(float(p.teds) for p in teds_pages) / gt_table_pages) if gt_table_pages else None
@@ -646,12 +526,12 @@ def aggregate_model_metrics(
     table_overflow_count = sum(int(p.pred_table_overflow_count) for p in pred_tbl_pages)
 
     if total_pred_tables > 0:
-        def _weighted_pct(attr: str) -> float:
+        def _weighted_pct(attr: str) -> float | None:
             total = 0.0
             for p in pred_tbl_pages:
                 rate = getattr(p, attr)
                 if rate is None:
-                    rate = 1.0 if p.pred_table_valid is True else 0.0
+                    return None  # A legacy checkpoint may lack this measurement.
                 total += float(rate) * p.pred_table_count
             return 100.0 * total / total_pred_tables
 
@@ -659,7 +539,7 @@ def aggregate_model_metrics(
         table_render_pct: float | None = _weighted_pct("pred_table_render_rate")
         table_grid_strict_pct: float | None = _weighted_pct("pred_table_grid_strict_rate")
         table_row_consistency_pct: float | None = _weighted_pct("pred_table_row_consistency")
-        table_parse_validity_pct = table_parse_pct
+        table_parse_validity_pct = table_parse_pct  # Legacy JSON field.
     else:
         table_parse_pct = None
         table_render_pct = None

@@ -46,7 +46,8 @@ RUN python3 -m venv --system-site-packages /opt/ocr-venv \
     && /opt/ocr-venv/bin/pip install --upgrade pip
 
 # Layer 1: Core OCR benchmark, UI, Tesseract, and ONNX dependencies
-RUN pip install \
+COPY requirements.txt /tmp/ocr-requirements.txt
+RUN pip install -c /tmp/ocr-requirements.txt \
     pytesseract \
     onnxruntime \
     rapidfuzz \

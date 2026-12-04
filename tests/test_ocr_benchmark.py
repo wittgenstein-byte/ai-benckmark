@@ -1636,6 +1636,10 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertNotIn("0.0 GB VRAM", report_txt)
 
     def test_unified_html_latex_grid_validity_levels_and_unnormalized_teds(self) -> None:
+        from dataclasses import replace
+        from datetime import datetime, timedelta
+        from importlib.metadata import version
+
         from llm_benchmark.monitor import diagnose_bottleneck, summarize_system_samples
         from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
         from ocr_benchmark.table_parser import compute_teds_score, extract_tables_and_segments
@@ -1747,30 +1751,68 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
         self.assertAlmostEqual(float(pm_un.pred_table_render_rate or 0.0), 1.0, places=5)
         self.assertAlmostEqual(float(pm_un.pred_table_grid_strict_rate or 0.0), 0.0, places=5)
 
-        agg = aggregate_model_metrics([pm_ov, pm_un], total_inference_s=1.0)
+        pm_text, _, _, _ = evaluate_page("doc_text", "tbl", gt_2x2, "A B 1 2", 25.0, gt_table_raw=gt_2x2)
+        agg = aggregate_model_metrics([pm_ov, pm_un, pm_text], total_inference_s=1.0)
         self.assertAlmostEqual(float(agg.table_parse_pct or 0.0), 100.0, places=1)
         self.assertAlmostEqual(float(agg.table_render_pct or 0.0), 50.0, places=1)
         self.assertAlmostEqual(float(agg.table_grid_strict_pct or 0.0), 0.0, places=1)
         self.assertAlmostEqual(float(agg.table_row_consistency_pct or 0.0), 75.0, places=1)
         self.assertEqual(agg.table_overflow_count, 1)
+        text_agg = aggregate_model_metrics([pm_text], total_inference_s=1.0)
+        self.assertIsNone(text_agg.table_parse_pct)
+        self.assertIsNone(text_agg.table_render_pct)
+        self.assertIsNone(text_agg.table_grid_strict_pct)
+        self.assertIsNone(text_agg.table_row_consistency_pct)
+        self.assertEqual(text_agg.avg_teds, 0.0)
+        legacy_page = replace(pm_un, pred_table_render_rate=None)
+        self.assertIsNone(aggregate_model_metrics([pm_ov, legacy_page], total_inference_s=1.0).table_render_pct)
 
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "run_grid"
             sys_sum = summarize_system_samples([])
             bneck = diagnose_bottleneck(sys_sum)
             m_spec = OCRModelSpec(name="test-grid", display_name="Test Grid", engine_type="mock")
+            text_spec = OCRModelSpec(name="tesseract5-tha", display_name="Tesseract 5", engine_type="tesseract")
             written = save_leaderboard_and_report(
                 run_dir=run_dir,
                 run_id="run_grid",
                 bench_config=OCRBenchmarkConfig(),
-                manifest={"dataset_id": "ds", "sample_size": 2, "total_human_verified_found": 2},
-                model_results=[build_model_result_payload(m_spec, agg, sys_sum, bneck, {}, run_dir, run_dir)],
+                manifest={"dataset_id": "ds", "sample_size": 3, "total_human_verified_found": 3},
+                model_results=[
+                    build_model_result_payload(m_spec, agg, sys_sum, bneck, {}, run_dir, run_dir),
+                    build_model_result_payload(text_spec, text_agg, sys_sum, bneck, {}, run_dir, run_dir),
+                ],
             )
             rep_md = written["report_md"].read_text(encoding="utf-8")
-            self.assertIn("Parse%", rep_md)
+            self.assertNotIn("| Parse% |", rep_md)
             self.assertIn("Render%", rep_md)
             self.assertIn("Grid-strict%", rep_md)
             self.assertIn("RowCons (%)", rep_md)
+            self.assertIn("| 0 / 0 | - | - | - | - |", rep_md)
+            leaderboard = json.loads(written["leaderboard_json"].read_text(encoding="utf-8"))
+            metadata = leaderboard["metadata"]
+            self.assertEqual(metadata["pythainlp_version"], version("pythainlp"))
+            self.assertEqual(metadata["rapidfuzz_version"], version("rapidfuzz"))
+            self.assertEqual(metadata["generated_at_utc"], leaderboard["generated_at_utc"])
+            self.assertEqual(datetime.fromisoformat(metadata["generated_at_utc"]).utcoffset(), timedelta(0))
+
+    def test_empty_latex_table_fails_grid_validation(self) -> None:
+        from ocr_benchmark.table_parser import parse_latex_tabular
+
+        empty_table = r"\begin{tabular}{cc} \hline \end{tabular}"
+        table = parse_latex_tabular(empty_table)
+        self.assertEqual(table.rows, [])
+        self.assertEqual(table.declared_cols, 2)
+        self.assertIn("empty_table", table.validation_notes)
+        self.assertFalse(table.parse_valid)
+        self.assertFalse(table.render_valid)
+        self.assertFalse(table.grid_strict_valid)
+        self.assertEqual(table.row_consistency, 0.0)
+
+        page, _, _, _ = evaluate_page("empty_table", "tbl", "", empty_table, 25.0)
+        self.assertEqual(page.pred_table_count, 1)
+        self.assertEqual(page.pred_table_parse_rate, 0.0)
+        self.assertEqual(page.pred_table_render_rate, 0.0)
 
     def test_latex_colspec_variants_and_multirow_no_double_count(self) -> None:
         from ocr_benchmark.table_parser import compute_teds_score, extract_tables_and_segments

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,6 @@ from llm_benchmark.monitor import BottleneckDiagnosis, SystemSummary
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import ModelAggregateMetrics, compute_paired_bootstrap_ci
 from ocr_benchmark.visualizer import sanitize_slug
-
-
-def _utc_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def save_leaderboard_and_report(
@@ -72,9 +69,16 @@ def save_leaderboard_and_report(
                 if ci_info.get("paired_vs_baseline"):
                     item["metrics"]["paired_vs_baseline"] = ci_info["paired_vs_baseline"]
 
+    generated_at = datetime.now(timezone.utc)
+    generated_at_utc = generated_at.isoformat()
     leaderboard_payload = {
         "run_id": run_id,
-        "generated_at_utc": _utc_iso(),
+        "generated_at_utc": generated_at_utc,
+        "metadata": {
+            "generated_at_utc": generated_at_utc,
+            "pythainlp_version": version("pythainlp"),
+            "rapidfuzz_version": version("rapidfuzz"),
+        },
         "dataset_id": manifest.get("dataset_id", bench_config.dataset_id),
         "only_human_verified": bench_config.only_human_verified,
         "total_human_verified_found": manifest.get("total_human_verified_found", 771),
@@ -91,8 +95,8 @@ def save_leaderboard_and_report(
         f"# รายงานผลทดสอบความแม่นยำ 2 แกนและความเร็ว Thai OCR Benchmark (`{run_id}`)",
         "",
         f"- **ชุดข้อมูล**: `{leaderboard_payload['dataset_id']}` (คัดจาก `human_verified` ทั้งหมด `{leaderboard_payload['total_human_verified_found']}` หน้า → สุ่มแบบแบ่งชั้น **{leaderboard_payload['sample_size']} หน้า**)",
-        f"- **เวลาสร้างรายงาน**: `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}`",
-        "- **แนวทางการประเมิน (Two-Track)**: ยุบตาราง LaTeX/HTML/Markdown (เชื่อมบรรทัดย่อยในเซลล์ + Adaptive Grid Order) ก่อนคำนวณ Diff และแยกประเมินโครงสร้างตารางด้วย TEDS / Parse Validity",
+        f"- **เวลาสร้างรายงาน**: `{generated_at.strftime('%Y-%m-%d %H:%M:%S UTC')}`",
+        "- **แนวทางการประเมิน (Two-Track)**: ยุบตาราง LaTeX/HTML/Markdown (เชื่อมบรรทัดย่อยในเซลล์ + Adaptive Grid Order) ก่อนคำนวณ Diff และแยกประเมินโครงสร้างตารางด้วย TEDS และการตรวจกริด",
         "- **เกณฑ์ Latency**: แสดงเฉพาะค่า **`p95`** ต่อหน้าตามที่กำหนด",
         "",
         "## แกนที่ 1: ความแม่นยำการอ่านตัวเขียนและความเร็ว (Text Recognition Accuracy vs Speed p95)",
@@ -131,8 +135,8 @@ def save_leaderboard_and_report(
         "",
         "## แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy — TEDS & Unified 2D Grid Validity)",
         "",
-        "| อันดับ | โมเดล | TEDS (%) | TEDS-Struct (%) | หน้าที่ GT มีตาราง | ตารางที่สร้าง (หน้า/ตาราง) | Parse% | Render% | Grid-strict% | RowCons (%) | แถวล้น (Overflow) |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| อันดับ | โมเดล | TEDS (%) | TEDS-Struct (%) | หน้าที่ GT มีตาราง | ตารางที่สร้าง (หน้า/ตาราง) | Render% | Grid-strict% | RowCons (%) | แถวล้น (Overflow) |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
 
     for rank, item in enumerate(sorted_results, 1):
@@ -142,7 +146,6 @@ def save_leaderboard_and_report(
         gt_tbl_pages = int(m.get("gt_table_pages", 0))
         pred_tbl_pages = int(m.get("pages_with_pred_tables", 0))
         total_tbls = int(m.get("total_pred_tables", pred_tbl_pages))
-        parse_pct = m.get("table_parse_pct") if m.get("table_parse_pct") is not None else m.get("table_parse_validity_pct")
         render_pct = m.get("table_render_pct")
         strict_pct = m.get("table_grid_strict_pct")
         row_cons_pct = m.get("table_row_consistency_pct")
@@ -151,7 +154,6 @@ def save_leaderboard_and_report(
         teds_str = f"**{avg_teds * 100:.2f}%**" if avg_teds is not None else "N/A"
         teds_s_str = f"{avg_teds_s * 100:.2f}%" if avg_teds_s is not None else "N/A"
         created_str = f"{pred_tbl_pages} / {total_tbls}"
-        parse_str = f"{parse_pct:.1f}%" if parse_pct is not None else "-"
         render_str = f"{render_pct:.1f}%" if render_pct is not None else "-"
         strict_str = f"**{strict_pct:.1f}%**" if strict_pct is not None else "-"
         row_cons_str = f"{row_cons_pct:.1f}%" if row_cons_pct is not None else "-"
@@ -159,7 +161,7 @@ def save_leaderboard_and_report(
 
         md_lines.append(
             f"| {rank} | `{item['model']['name']}` | {teds_str} | {teds_s_str} | "
-            f"{gt_tbl_pages} | {created_str} | {parse_str} | {render_str} | "
+            f"{gt_tbl_pages} | {created_str} | {render_str} | "
             f"{strict_str} | {row_cons_str} | {overflow_str} |"
         )
 
