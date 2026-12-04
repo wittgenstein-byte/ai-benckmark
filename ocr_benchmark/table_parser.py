@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -55,6 +56,18 @@ class ParsedTable:
     source_format: str
     is_valid: bool = True
     validation_notes: list[str] = field(default_factory=list)
+    parse_valid: bool = True
+    render_valid: bool = True
+    grid_strict_valid: bool = True
+    row_consistency: float = 1.0
+    target_cols: int = 0
+    declared_cols: int | None = None
+    overflow_rows: list[int] = field(default_factory=list)
+    underflow_rows: list[int] = field(default_factory=list)
+    has_row_overflow: bool = False
+    has_row_underflow: bool = False
+    has_dangling_rowspan: bool = False
+    has_span_collision: bool = False
 
     @property
     def num_rows(self) -> int:
@@ -62,6 +75,8 @@ class ParsedTable:
 
     @property
     def num_cols(self) -> int:
+        if self.target_cols > 0:
+            return self.target_cols
         if not self.rows:
             return 0
         return max(sum(max(1, c.colspan) for c in row) for row in self.rows)
@@ -69,6 +84,25 @@ class ParsedTable:
     @property
     def cell_count(self) -> int:
         return sum(1 for row in self.rows for cell in row if cell.text.strip())
+
+    def to_dataframe_grid(self) -> tuple[list[list[str]], dict[str, Any]]:
+        """Normalize into a rectangular grid for downstream DataFrame/Excel export (never for TEDS)."""
+        matrix = self.expand_to_matrix()
+        meta = {
+            "source_format": self.source_format,
+            "target_cols": self.target_cols,
+            "declared_cols": self.declared_cols,
+            "parse_valid": self.parse_valid,
+            "render_valid": self.render_valid,
+            "grid_strict_valid": self.grid_strict_valid,
+            "row_consistency": self.row_consistency,
+            "has_row_overflow": self.has_row_overflow,
+            "has_row_underflow": self.has_row_underflow,
+            "overflow_rows": list(self.overflow_rows),
+            "underflow_rows": list(self.underflow_rows),
+            "validation_notes": list(self.validation_notes),
+        }
+        return matrix, meta
 
     def expand_to_matrix(self) -> list[list[str]]:
         """Expand cells with rowspan/colspan into a dense R x C grid of cell texts."""
@@ -150,6 +184,132 @@ class ParsedTable:
                 cell_html.append(f"<td{attr_str}>{escaped}</td>")
             row_html.append("<tr>" + "".join(cell_html) + "</tr>")
         return "<table>" + "".join(row_html) + "</table>"
+
+
+def validate_table_grid(
+    rows: list[list[TableCell]],
+    source_format: str,
+    parse_ok: bool,
+    declared_cols: int | None = None,
+    base_notes: list[str] | None = None,
+) -> ParsedTable:
+    """Expand cells with colspan/rowspan into a 2D occupancy grid and score multi-level validity."""
+    notes = list(base_notes or [])
+    num_r = len(rows)
+    if num_r == 0:
+        return ParsedTable(
+            rows=[],
+            source_format=source_format,
+            is_valid=False,
+            validation_notes=notes,
+            parse_valid=False,
+            render_valid=False,
+            grid_strict_valid=False,
+            row_consistency=0.0,
+            target_cols=declared_cols or 0,
+            declared_cols=declared_cols,
+        )
+
+    occupied: set[tuple[int, int]] = set()
+    row_collisions = [False] * num_r
+    span_collision = False
+    dangling_rowspan = False
+
+    for r_idx, row in enumerate(rows):
+        c_idx = 0
+        for cell in row:
+            while (r_idx, c_idx) in occupied:
+                c_idx += 1
+            rs = max(1, cell.rowspan)
+            cs = max(1, cell.colspan)
+            if r_idx + rs > num_r:
+                dangling_rowspan = True
+            for dr in range(rs):
+                rr = r_idx + dr
+                if rr >= num_r:
+                    break
+                for dc in range(cs):
+                    coord = (rr, c_idx + dc)
+                    if coord in occupied:
+                        span_collision = True
+                        row_collisions[rr] = True
+                    occupied.add(coord)
+            c_idx += cs
+
+    row_max_extents: list[int] = []
+    row_filled_slots: list[int] = []
+    for r_idx in range(num_r):
+        cols_in_row = [c for (r, c) in occupied if r == r_idx]
+        max_ext = (max(cols_in_row) + 1) if cols_in_row else 0
+        filled = len(cols_in_row)
+        row_max_extents.append(max_ext)
+        row_filled_slots.append(filled)
+
+    if declared_cols is not None and declared_cols > 0:
+        target_cols = declared_cols
+    else:
+        eff_widths = [
+            (filled if filled == max_ext else max_ext)
+            for max_ext, filled in zip(row_max_extents, row_filled_slots)
+            if max_ext > 0
+        ]
+        if eff_widths:
+            counts = Counter(eff_widths)
+            header_w = eff_widths[0]
+            target_cols = max(
+                counts.keys(),
+                key=lambda w: (counts[w], 1 if w == header_w else 0, -w),
+            )
+        else:
+            target_cols = 0
+
+    overflow_rows: list[int] = []
+    underflow_rows: list[int] = []
+    consistent_rows = 0
+    for r_idx in range(num_r):
+        max_ext = row_max_extents[r_idx]
+        filled = row_filled_slots[r_idx]
+        if target_cols > 0 and max_ext > target_cols:
+            overflow_rows.append(r_idx)
+        if target_cols > 0 and (filled < target_cols or max_ext < target_cols):
+            underflow_rows.append(r_idx)
+        if target_cols > 0 and max_ext == target_cols and filled == target_cols and not row_collisions[r_idx]:
+            consistent_rows += 1
+
+    has_overflow = bool(overflow_rows)
+    has_underflow = bool(underflow_rows)
+    if has_overflow:
+        notes.append(f"row_overflow:{overflow_rows}")
+    if has_underflow:
+        notes.append(f"row_underflow:{underflow_rows}")
+    if dangling_rowspan:
+        notes.append("dangling_rowspan")
+    if span_collision:
+        notes.append("span_collision")
+
+    parse_valid = bool(parse_ok and num_r > 0)
+    render_valid = bool(parse_valid and target_cols > 0 and not has_overflow and not span_collision)
+    grid_strict_valid = bool(render_valid and not has_underflow and not dangling_rowspan)
+    row_consistency = (consistent_rows / num_r) if (parse_valid and num_r > 0) else 0.0
+
+    return ParsedTable(
+        rows=rows,
+        source_format=source_format,
+        is_valid=grid_strict_valid,
+        validation_notes=notes,
+        parse_valid=parse_valid,
+        render_valid=render_valid,
+        grid_strict_valid=grid_strict_valid,
+        row_consistency=row_consistency,
+        target_cols=target_cols,
+        declared_cols=declared_cols,
+        overflow_rows=overflow_rows,
+        underflow_rows=underflow_rows,
+        has_row_overflow=has_overflow,
+        has_row_underflow=has_underflow,
+        has_dangling_rowspan=dangling_rowspan,
+        has_span_collision=span_collision,
+    )
 
 
 def _is_thai_char(ch: str) -> bool:
@@ -293,9 +453,87 @@ def _parse_latex_cell_meta(raw_cell: str) -> tuple[list[str], int, int]:
     return frags, rowspan, colspan
 
 
-def _skip_optional_bracket_and_braces(text: str, pos: int, required_braces: int) -> int:
+_LATEX_SINGLE_COL_LETTERS = frozenset("lcrXSLCRYdQpmbPMBwW")
+_LATEX_ONE_ARG_COL_LETTERS = frozenset("pmbPMBS")
+_LATEX_TWO_ARG_COL_LETTERS = frozenset("wW")
+
+
+def _parse_latex_colspec_count(colspec: str) -> int | None:
+    """Count declared columns in a LaTeX tabular preamble such as `|c|p{6cm}|*{2}{l}|`."""
+    if not colspec:
+        return None
+    count = 0
+    i = 0
+    n = len(colspec)
+    while i < n:
+        ch = colspec[i]
+        if ch.isspace() or ch in "|!:":
+            i += 1
+            continue
+        if ch == "*":
+            i += 1
+            while i < n and colspec[i].isspace():
+                i += 1
+            rep_res = read_balanced_braces(colspec, i)
+            if rep_res is None:
+                continue
+            rep_str, i = rep_res
+            while i < n and colspec[i].isspace():
+                i += 1
+            sub_res = read_balanced_braces(colspec, i)
+            if sub_res is None:
+                continue
+            sub_spec, i = sub_res
+            try:
+                reps = max(0, int(rep_str.strip()))
+            except ValueError:
+                reps = 0
+            sub_cnt = _parse_latex_colspec_count(sub_spec) or 0
+            count += reps * sub_cnt
+            continue
+        if ch in "@!><":
+            i += 1
+            while i < n and colspec[i].isspace():
+                i += 1
+            mod_res = read_balanced_braces(colspec, i)
+            if mod_res is not None:
+                i = mod_res[1]
+            continue
+        if ch in _LATEX_SINGLE_COL_LETTERS:
+            count += 1
+            i += 1
+            while i < n and colspec[i].isspace():
+                i += 1
+            if i < n and colspec[i] == "[":
+                close_sq = colspec.find("]", i + 1)
+                if close_sq != -1:
+                    i = close_sq + 1
+                    while i < n and colspec[i].isspace():
+                        i += 1
+            n_braces = 2 if ch in _LATEX_TWO_ARG_COL_LETTERS else (1 if ch in _LATEX_ONE_ARG_COL_LETTERS else 0)
+            if ch == "Q" and i < n and colspec[i] == "{":
+                n_braces = 1
+            for _ in range(n_braces):
+                while i < n and colspec[i].isspace():
+                    i += 1
+                arg_res = read_balanced_braces(colspec, i)
+                if arg_res is None:
+                    break
+                i = arg_res[1]
+            continue
+        if ch == "{":
+            grp_res = read_balanced_braces(colspec, i)
+            if grp_res is not None:
+                i = grp_res[1]
+                continue
+        i += 1
+    return count if count > 0 else None
+
+
+def _extract_latex_header_braces(text: str, pos: int, required_braces: int) -> tuple[int, list[str]]:
     n = len(text)
     cur = pos
+    captured: list[str] = []
     while cur < n and text[cur].isspace():
         cur += 1
     if cur < n and text[cur] == "[":
@@ -308,7 +546,13 @@ def _skip_optional_bracket_and_braces(text: str, pos: int, required_braces: int)
         res = read_balanced_braces(text, cur)
         if res is None:
             break
+        captured.append(res[0])
         cur = res[1]
+    return cur, captured
+
+
+def _skip_optional_bracket_and_braces(text: str, pos: int, required_braces: int) -> int:
+    cur, _ = _extract_latex_header_braces(text, pos, required_braces)
     return cur
 
 
@@ -340,11 +584,12 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
     notes: list[str] = []
     m = _LATEX_TABULAR_BEGIN_RE.search(raw_block)
     if not m:
-        return ParsedTable(rows=[], source_format="latex", is_valid=False, validation_notes=["missing_begin_tabular"])
+        return validate_table_grid([], source_format="latex", parse_ok=False, base_notes=["missing_begin_tabular"])
 
     env_name = m.group(1)
     required_braces = 2 if env_name.lower() in {"tabular*", "tabularx"} else 1
-    body_start = _skip_optional_bracket_and_braces(raw_block, m.end(), required_braces)
+    body_start, header_braces = _extract_latex_header_braces(raw_block, m.end(), required_braces)
+    declared_cols = _parse_latex_colspec_count(header_braces[-1]) if len(header_braces) >= required_braces else None
     end_match = _find_matching_latex_end(raw_block, body_start, env_name)
     is_closed = end_match is not None
     if end_match is not None:
@@ -454,7 +699,10 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         for cell in row:
             cs = max(1, cell.colspan)
             rs = max(1, cell.rowspan)
-            is_shadow = active_rowspans.get(c_cursor, 0) > 0 and not cell.text.strip()
+            is_shadow = (
+                all(active_rowspans.get(c_cursor + dc, 0) > 0 for dc in range(cs))
+                and not cell.text.strip()
+            )
             if rs > 1:
                 for dc in range(cs):
                     active_rowspans[c_cursor + dc] = max(active_rowspans.get(c_cursor + dc, 0), rs)
@@ -467,11 +715,13 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
             if active_rowspans[k] <= 0:
                 del active_rowspans[k]
 
-    consistent = len(set(row_widths)) <= 1
-    if not consistent:
-        notes.append(f"inconsistent_col_counts:{row_widths}")
-    is_valid = is_closed and consistent and len(cleaned_rows) > 0
-    return ParsedTable(rows=cleaned_rows, source_format="latex", is_valid=is_valid, validation_notes=notes)
+    return validate_table_grid(
+        rows=cleaned_rows,
+        source_format="latex",
+        parse_ok=is_closed,
+        declared_cols=declared_cols,
+        base_notes=notes,
+    )
 
 
 class _HTMLTableParser(HTMLParser):
@@ -479,6 +729,10 @@ class _HTMLTableParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.join_mode = join_mode
         self.rows: list[list[TableCell]] = []
+        self.colgroup_cols: int = 0
+        self._in_colgroup = False
+        self._colgroup_span_pending = 0
+        self._colgroup_saw_col = False
         self._in_row = False
         self._in_cell = False
         self._cur_row: list[TableCell] = []
@@ -488,13 +742,60 @@ class _HTMLTableParser(HTMLParser):
         self._cur_colspan = 1
         self._cur_is_header = False
 
+    def _flush_cell(self) -> None:
+        if not self._in_cell:
+            return
+        if self._cur_frag:
+            self._cur_cell_parts.append("".join(self._cur_frag))
+            self._cur_frag = []
+        txt = join_thai_multiline_fragments(self._cur_cell_parts, join_mode=self.join_mode)
+        self._cur_row.append(
+            TableCell(
+                text=txt,
+                rowspan=self._cur_rowspan,
+                colspan=self._cur_colspan,
+                is_header=self._cur_is_header,
+            )
+        )
+        self._in_cell = False
+
+    def _flush_row(self) -> None:
+        self._flush_cell()
+        if self._in_row and self._cur_row:
+            self.rows.append(self._cur_row)
+        self._cur_row = []
+        self._in_row = False
+
+    def close(self) -> None:
+        super().close()
+        if self._in_colgroup and not self._colgroup_saw_col:
+            self.colgroup_cols += self._colgroup_span_pending
+        self._in_colgroup = False
+        self._flush_row()
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if t == "tr":
+        if t == "colgroup":
+            self._in_colgroup = True
+            self._colgroup_saw_col = False
+            try:
+                self._colgroup_span_pending = max(1, int(attr_map.get("span", "1") or "1"))
+            except ValueError:
+                self._colgroup_span_pending = 1
+        elif t == "col":
+            try:
+                span = max(1, int(attr_map.get("span", "1") or "1"))
+            except ValueError:
+                span = 1
+            self.colgroup_cols += span
+            self._colgroup_saw_col = True
+        elif t == "tr":
+            self._flush_row()
             self._in_row = True
             self._cur_row = []
         elif t in {"td", "th"} and self._in_row:
+            self._flush_cell()
             self._in_cell = True
             self._cur_cell_parts = []
             self._cur_frag = []
@@ -514,24 +815,16 @@ class _HTMLTableParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in {"td", "th"} and self._in_cell:
-            if self._cur_frag:
-                self._cur_cell_parts.append("".join(self._cur_frag))
-                self._cur_frag = []
-            txt = join_thai_multiline_fragments(self._cur_cell_parts, join_mode=self.join_mode)
-            self._cur_row.append(
-                TableCell(
-                    text=txt,
-                    rowspan=self._cur_rowspan,
-                    colspan=self._cur_colspan,
-                    is_header=self._cur_is_header,
-                )
-            )
-            self._in_cell = False
+        if t == "colgroup":
+            if self._in_colgroup and not self._colgroup_saw_col:
+                self.colgroup_cols += self._colgroup_span_pending
+            self._in_colgroup = False
+        elif t in {"td", "th"} and self._in_cell:
+            self._flush_cell()
         elif t == "tr" and self._in_row:
-            if self._cur_row:
-                self.rows.append(self._cur_row)
-            self._in_row = False
+            self._flush_row()
+        elif t == "table":
+            self._flush_row()
 
     def handle_data(self, data: str) -> None:
         if self._in_cell:
@@ -543,9 +836,25 @@ def parse_html_table(raw_html: str, join_mode: str = "smart_thai") -> ParsedTabl
     parser = _HTMLTableParser(join_mode=join_mode)
     parser.feed(raw_html)
     parser.close()
-    is_valid = len(parser.rows) > 0 and "<table" in raw_html.lower() and "</table>" in raw_html.lower()
-    notes = [] if is_valid else ["invalid_or_empty_html_table"]
-    return ParsedTable(rows=parser.rows, source_format="html", is_valid=is_valid, validation_notes=notes)
+
+    table_tags = re.findall(r"<(/?)table\b", raw_html, flags=re.IGNORECASE)
+    open_cnt = sum(1 for slash in table_tags if not slash)
+    close_cnt = sum(1 for slash in table_tags if slash)
+    is_closed = open_cnt >= 1 and open_cnt == close_cnt
+    notes: list[str] = []
+    if not is_closed:
+        notes.append("unclosed_html_table")
+    if not parser.rows:
+        notes.append("empty_table")
+
+    declared = parser.colgroup_cols if parser.colgroup_cols > 0 else None
+    return validate_table_grid(
+        rows=parser.rows,
+        source_format="html",
+        parse_ok=is_closed,
+        declared_cols=declared,
+        base_notes=notes,
+    )
 
 
 def _split_md_pipe_row(line: str) -> list[str]:
@@ -562,9 +871,9 @@ def parse_markdown_table(raw_md: str, join_mode: str = "smart_thai") -> ParsedTa
     """Parse a Markdown pipe table into a ParsedTable."""
     lines = [ln for ln in raw_md.splitlines() if ln.strip()]
     if len(lines) < 2 or not _MD_SEP_LINE_RE.match(lines[1]):
-        return ParsedTable(rows=[], source_format="markdown", is_valid=False, validation_notes=["invalid_md_table"])
+        return validate_table_grid([], source_format="markdown", parse_ok=False, base_notes=["invalid_md_table"])
+    sep_cols = len(_split_md_pipe_row(lines[1]))
     rows: list[list[TableCell]] = []
-    widths: list[int] = []
     for idx, ln in enumerate(lines):
         if idx == 1:
             continue
@@ -577,14 +886,34 @@ def parse_markdown_table(raw_md: str, join_mode: str = "smart_thai") -> ParsedTa
             for c in cells_raw
         ]
         rows.append(row_cells)
-        widths.append(len(row_cells))
-    consistent = len(set(widths)) <= 1
-    return ParsedTable(
+    return validate_table_grid(
         rows=rows,
         source_format="markdown",
-        is_valid=bool(rows) and consistent,
-        validation_notes=[] if consistent else [f"inconsistent_md_cols:{widths}"],
+        parse_ok=bool(rows),
+        declared_cols=sep_cols if sep_cols > 0 else None,
+        base_notes=[],
     )
+
+
+def _find_html_table_spans(text: str) -> list[tuple[int, int]]:
+    """Find character `(start, end)` spans of HTML tables (including unclosed EOF tables)."""
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start_pos: int | None = None
+    for m in re.finditer(r"<(/?)table\b[^>]*>", text, flags=re.IGNORECASE):
+        is_close = bool(m.group(1))
+        if not is_close:
+            if depth == 0:
+                start_pos = m.start()
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0 and start_pos is not None:
+                spans.append((start_pos, m.end()))
+                start_pos = None
+    if depth > 0 and start_pos is not None:
+        spans.append((start_pos, len(text)))
+    return spans
 
 
 def _find_md_table_spans(text: str) -> list[tuple[int, int]]:
@@ -642,10 +971,10 @@ def extract_tables_and_segments(
         raw_spans.append((m.start(), end_idx, "latex"))
         cursor = end_idx
 
-    # 2. HTML <table>...</table> blocks not overlapping LaTeX spans
-    for m in _HTML_TABLE_BLOCK_RE.finditer(cleaned):
-        if not any(s <= m.start() < e or s < m.end() <= e for s, e, _ in raw_spans):
-            raw_spans.append((m.start(), m.end(), "html"))
+    # 2. HTML <table>...</table> blocks (including unclosed EOF) not overlapping LaTeX spans
+    for s_off, e_off in _find_html_table_spans(cleaned):
+        if not any(s <= s_off < e or s < e_off <= e for s, e, _ in raw_spans):
+            raw_spans.append((s_off, e_off, "html"))
 
     # 3. Markdown pipe tables not overlapping LaTeX/HTML spans
     for s_off, e_off in _find_md_table_spans(cleaned):
@@ -671,7 +1000,7 @@ def extract_tables_and_segments(
             tbl = parse_markdown_table(block, join_mode=join_mode)
         if tbl.rows:
             segments.append(("table", tbl))
-            tables.append(tbl)
+        tables.append(tbl)
         pos = e_off
 
     if pos < len(cleaned):

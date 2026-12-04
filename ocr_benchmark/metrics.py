@@ -367,13 +367,18 @@ class PageEvalMetrics:
     true_deletions: int = 0
     relocated_chars: int = 0
     table_order_mode: str = "none"
-    # Track 2 extensions (table structure TEDS & validity)
+    # Track 2 extensions (table structure TEDS & multi-level grid validity)
     has_gt_table: bool = False
     pred_table_count: int = 0
     pred_table_valid: bool | None = None
     pred_table_cells: int = 0
     teds: float | None = None
     teds_struct: float | None = None
+    pred_table_parse_rate: float | None = None
+    pred_table_render_rate: float | None = None
+    pred_table_grid_strict_rate: float | None = None
+    pred_table_row_consistency: float | None = None
+    pred_table_overflow_count: int = 0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PageEvalMetrics":
@@ -431,6 +436,12 @@ class ModelAggregateMetrics:
     avg_teds_struct: float | None = None
     pages_with_pred_tables: int = 0
     table_parse_validity_pct: float | None = None
+    total_pred_tables: int = 0
+    table_parse_pct: float | None = None
+    table_render_pct: float | None = None
+    table_grid_strict_pct: float | None = None
+    table_row_consistency_pct: float | None = None
+    table_overflow_count: int = 0
 
 
 def evaluate_page(
@@ -490,15 +501,33 @@ def evaluate_page(
     completeness = (pred_len / gt_len) if gt_len > 0 else 1.0
     recall_warning = (not success) or (gt_len >= 20 and completeness < 0.85)
 
-    # Track 2: Table Structure Extraction & Conditional TEDS
+    # Track 2: Table Structure Extraction, Conditional TEDS & Unified Multi-Level Grid Validity
     _, pred_tables = extract_tables_and_segments(pred_raw) if success else ([], [])
-    _, gt_tables = extract_tables_and_segments(gt_table_raw or gt_raw)
+    _, gt_tables_all = extract_tables_and_segments(gt_table_raw or gt_raw)
+    gt_tables = [t for t in gt_tables_all if t.rows]
+    non_empty_pred_tables = [t for t in pred_tables if t.rows]
+
     has_gt_table = len(gt_tables) > 0
     pred_table_count = len(pred_tables)
     pred_table_cells = sum(t.cell_count for t in pred_tables)
-    pred_table_valid = all(t.is_valid for t in pred_tables) if pred_tables else None
+    if pred_tables:
+        k_tbl = float(len(pred_tables))
+        pred_table_parse_rate = sum(1.0 for t in pred_tables if t.parse_valid) / k_tbl
+        pred_table_render_rate = sum(1.0 for t in pred_tables if t.render_valid) / k_tbl
+        pred_table_grid_strict_rate = sum(1.0 for t in pred_tables if t.grid_strict_valid) / k_tbl
+        pred_table_row_consistency = sum(t.row_consistency for t in pred_tables) / k_tbl
+        pred_table_overflow_count = sum(1 for t in pred_tables if t.has_row_overflow)
+        pred_table_valid = all(t.grid_strict_valid for t in pred_tables)
+    else:
+        pred_table_parse_rate = None
+        pred_table_render_rate = None
+        pred_table_grid_strict_rate = None
+        pred_table_row_consistency = None
+        pred_table_overflow_count = 0
+        pred_table_valid = None
+
     if has_gt_table:
-        teds_val, teds_struct_val = compute_teds_score(gt_tables, pred_tables)
+        teds_val, teds_struct_val = compute_teds_score(gt_tables, non_empty_pred_tables)
     else:
         teds_val, teds_struct_val = None, None
 
@@ -541,6 +570,11 @@ def evaluate_page(
         pred_table_cells=pred_table_cells,
         teds=teds_val,
         teds_struct=teds_struct_val,
+        pred_table_parse_rate=pred_table_parse_rate,
+        pred_table_render_rate=pred_table_render_rate,
+        pred_table_grid_strict_rate=pred_table_grid_strict_rate,
+        pred_table_row_consistency=pred_table_row_consistency,
+        pred_table_overflow_count=pred_table_overflow_count,
     )
     return metrics, gt_norm, pred_norm, opcodes
 
@@ -608,11 +642,30 @@ def aggregate_model_metrics(
 
     pred_tbl_pages = [p for p in pages if p.pred_table_count > 0]
     pages_with_pred_tables = len(pred_tbl_pages)
-    table_parse_validity_pct = (
-        (100.0 * sum(1 for p in pred_tbl_pages if p.pred_table_valid is True) / pages_with_pred_tables)
-        if pages_with_pred_tables > 0
-        else None
-    )
+    total_pred_tables = sum(p.pred_table_count for p in pred_tbl_pages)
+    table_overflow_count = sum(int(p.pred_table_overflow_count) for p in pred_tbl_pages)
+
+    if total_pred_tables > 0:
+        def _weighted_pct(attr: str) -> float:
+            total = 0.0
+            for p in pred_tbl_pages:
+                rate = getattr(p, attr)
+                if rate is None:
+                    rate = 1.0 if p.pred_table_valid is True else 0.0
+                total += float(rate) * p.pred_table_count
+            return 100.0 * total / total_pred_tables
+
+        table_parse_pct: float | None = _weighted_pct("pred_table_parse_rate")
+        table_render_pct: float | None = _weighted_pct("pred_table_render_rate")
+        table_grid_strict_pct: float | None = _weighted_pct("pred_table_grid_strict_rate")
+        table_row_consistency_pct: float | None = _weighted_pct("pred_table_row_consistency")
+        table_parse_validity_pct = table_parse_pct
+    else:
+        table_parse_pct = None
+        table_render_pct = None
+        table_grid_strict_pct = None
+        table_row_consistency_pct = None
+        table_parse_validity_pct = None
 
     latencies_ms = [p.latency_ms for p in succeeded] if succeeded else [p.latency_ms for p in pages]
     latency_p95_ms = percentile_95(latencies_ms)
@@ -671,6 +724,12 @@ def aggregate_model_metrics(
         avg_teds_struct=avg_teds_struct,
         pages_with_pred_tables=pages_with_pred_tables,
         table_parse_validity_pct=table_parse_validity_pct,
+        total_pred_tables=total_pred_tables,
+        table_parse_pct=table_parse_pct,
+        table_render_pct=table_render_pct,
+        table_grid_strict_pct=table_grid_strict_pct,
+        table_row_consistency_pct=table_row_consistency_pct,
+        table_overflow_count=table_overflow_count,
     )
 
 
