@@ -1772,6 +1772,182 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertIn("Grid-strict%", rep_md)
             self.assertIn("RowCons (%)", rep_md)
 
+    def test_latex_colspec_variants_and_multirow_no_double_count(self) -> None:
+        from ocr_benchmark.table_parser import compute_teds_score, extract_tables_and_segments
+
+        # 1. Group A preserved: genuine header overflow
+        group_a_latex = (
+            r"\begin{tabular}{|c|c|c|}" "\n"
+            r"\hline" "\n"
+            r"หัวข้อ & ยอดเดิม & ยอดใหม่ & เกินมา \\" "\n"
+            r"\hline" "\n"
+            r"ก & 1 & 2 \\" "\n"
+            r"ข & 3 & 4 \\" "\n"
+            r"ค & 5 & 6 \\" "\n"
+            r"\hline" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_a = extract_tables_and_segments(group_a_latex)
+        self.assertEqual(len(tbls_a), 1)
+        self.assertFalse(tbls_a[0].render_valid)
+        self.assertTrue(tbls_a[0].has_row_overflow)
+        self.assertEqual(tbls_a[0].overflow_rows, [0])
+
+        # 2a. Group B: unbraced * repeat specs
+        unbraced_star_5 = (
+            r"\begin{tabular}{|l|*{4}r|}" "\n"
+            r"รายการ & ก & ข & ค & ง \\" "\n"
+            r"1 & 10 & 20 & 30 & 40 \\" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_s5 = extract_tables_and_segments(unbraced_star_5)
+        self.assertEqual(tbls_s5[0].declared_cols, 5)
+        self.assertTrue(tbls_s5[0].render_valid)
+        self.assertTrue(tbls_s5[0].grid_strict_valid)
+        self.assertFalse(tbls_s5[0].has_row_overflow)
+
+        unbraced_star_3 = (
+            r"\begin{tabular}{*3c}" "\n"
+            r"A & B & C \\" "\n"
+            r"1 & 2 & 3 \\" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_s3 = extract_tables_and_segments(unbraced_star_3)
+        self.assertEqual(tbls_s3[0].declared_cols, 3)
+        self.assertTrue(tbls_s3[0].render_valid)
+        self.assertTrue(tbls_s3[0].grid_strict_valid)
+        self.assertFalse(tbls_s3[0].has_row_overflow)
+
+        # 2b. Group B: tabular* [t] after width, \extracolsep{\fill}, \vline, D{...}, custom C/x col letters
+        tabular_star_latex = (
+            r"\begin{tabular*}{\textwidth}[t]{@{\extracolsep{\fill}} \vline l D{.}{.}{2} C{3cm} x{2cm} \vline}" "\n"
+            r"รายการ & จำนวน & หน่วย & หมายเหตุ \\" "\n"
+            r"งบดำเนินงาน & 10.50 & บาท & ปกติ \\" "\n"
+            r"\end{tabular*}"
+        )
+        _, tbls_ts = extract_tables_and_segments(tabular_star_latex)
+        self.assertEqual(tbls_ts[0].declared_cols, 4)
+        self.assertTrue(tbls_ts[0].render_valid)
+        self.assertTrue(tbls_ts[0].grid_strict_valid)
+
+        # 2c. Group B: \\& without whitespace and nested inner tabular
+        nested_and_tight_latex = (
+            r"\begin{tabular}{|c|l|l|}" "\n"
+            r"ที่ & หัวข้อ & รายละเอียด \\" "\n"
+            r"\multirow{2}{*}{1} & ข้อ 1 & \begin{tabular}[c]{@{}l@{}} บรรทัด 1 \\ บรรทัด 2 \end{tabular}\\& ข้อ 2 & ปิดท้าย \\" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_nt = extract_tables_and_segments(nested_and_tight_latex)
+        self.assertEqual(len(tbls_nt), 1)
+        self.assertTrue(tbls_nt[0].render_valid)
+        self.assertTrue(tbls_nt[0].grid_strict_valid)
+        self.assertEqual(len(tbls_nt[0].rows), 3)
+        self.assertEqual(tbls_nt[0].rows[1][2].text, "บรรทัด 1 บรรทัด 2")
+        self.assertEqual(tbls_nt[0].rows[2][0].text, "ข้อ 2")
+        self.assertEqual(tbls_nt[0].rows[2][1].text, "ปิดท้าย")
+
+        # 2d. Group B: genuine VLM colspec mismatch adds diagnostic note
+        vlm_mismatch = (
+            r"\begin{tabular}{|c|c|}" "\n"
+            r"A & B & C \\" "\n"
+            r"1 & 2 & 3 \\" "\n"
+            r"4 & 5 & 6 \\" "\n"
+            r"7 & 8 & 9 \\" "\n"
+            r"10 & 11 & 12 \\" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_mm = extract_tables_and_segments(vlm_mismatch)
+        self.assertFalse(tbls_mm[0].render_valid)
+        self.assertTrue(tbls_mm[0].has_row_overflow)
+        self.assertIn("colspec_mismatch:declared=2,modal=3", tbls_mm[0].validation_notes)
+
+        # 3a. Group C: \multirow{3} with \cline{2-4} and empty unspanned "หมายเหตุ" column
+        cline_multirow = (
+            r"\begin{tabular}{|l|l|r|l|}" "\n"
+            r"\hline" "\n"
+            r"หมวด & รายการ & จำนวน & หมายเหตุ \\" "\n"
+            r"\hline" "\n"
+            r"\multirow{3}{*}{หมวด ก} & ย่อย 1 & 10 & \\" "\n"
+            r"\cline{2-4}" "\n"
+            r" & ย่อย 2 & 20 & \\" "\n"
+            r"\cline{2-4}" "\n"
+            r" & ย่อย 3 & 30 & ครบ \\" "\n"
+            r"\hline" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_cm = extract_tables_and_segments(cline_multirow)
+        self.assertEqual(len(tbls_cm), 1)
+        t_cm = tbls_cm[0]
+        self.assertTrue(t_cm.render_valid)
+        self.assertTrue(t_cm.grid_strict_valid)
+        self.assertFalse(t_cm.has_row_overflow)
+        self.assertFalse(t_cm.has_dangling_rowspan)
+        self.assertEqual(t_cm.rows[1][0].rowspan, 1 + 2)  # rowspan == 3
+
+        # 3b. Group C: line-height \multirow{k} next to \makecell (clamps to rowspan=1, matches flat 6x3 HTML)
+        line_height_latex = (
+            r"\begin{tabular}{|c|l|c|}" "\n"
+            r"\hline" "\n"
+            r"ลำดับ & รายการ & ค่า \\" "\n"
+            r"\hline" "\n"
+            r"\multirow{3}{*}{1} & \makecell{ก \\ ข \\ ค} & 10 \\" "\n"
+            r"\multirow{3}{*}{2} & \makecell{ง \\ จ \\ ฉ} & 20 \\" "\n"
+            r"\multirow{3}{*}{3} & \makecell{ช \\ ซ \\ ฌ} & 30 \\" "\n"
+            r"\multirow{4}{*}{4} & \makecell{ญ \\ ฎ \\ ฏ \\ ฐ} & 40 \\" "\n"
+            r"\multirow{3}{*}{5} & \makecell{ฑ \\ ฒ \\ ณ} & 50 \\" "\n"
+            r"\hline" "\n"
+            r"\end{tabular}"
+        )
+        html_6x3 = (
+            "<table>"
+            "<tr><th>ลำดับ</th><th>รายการ</th><th>ค่า</th></tr>"
+            "<tr><td>1</td><td>ก<br>ข<br>ค</td><td>10</td></tr>"
+            "<tr><td>2</td><td>ง<br>จ<br>ฉ</td><td>20</td></tr>"
+            "<tr><td>3</td><td>ช<br>ซ<br>ฌ</td><td>30</td></tr>"
+            "<tr><td>4</td><td>ญ<br>ฎ<br>ฏ<br>ฐ</td><td>40</td></tr>"
+            "<tr><td>5</td><td>ฑ<br>ฒ<br>ณ</td><td>50</td></tr>"
+            "</table>"
+        )
+        _, tbls_lh = extract_tables_and_segments(line_height_latex)
+        _, tbls_html6 = extract_tables_and_segments(html_6x3)
+        t_lh = tbls_lh[0]
+        self.assertTrue(t_lh.render_valid)
+        self.assertTrue(t_lh.grid_strict_valid)
+        self.assertEqual(t_lh.overflow_rows, [])
+        self.assertFalse(t_lh.has_dangling_rowspan)
+        teds_lh, teds_s_lh = compute_teds_score(tbls_html6, tbls_lh)
+        self.assertAlmostEqual(teds_lh, 1.0, places=5)
+        self.assertAlmostEqual(teds_s_lh, 1.0, places=5)
+
+        # 3c. Group C: all-\multirow{2} header row followed by `& & \\ \hline`
+        all_mr_header = (
+            r"\begin{tabular}{|c|c|c|}" "\n"
+            r"\hline" "\n"
+            r"\multirow{2}{*}{ที่} & \multirow{2}{*}{รายการ} & \multirow{2}{*}{จำนวน} \\" "\n"
+            r"& & \\" "\n"
+            r"\hline" "\n"
+            r"1 & ก & 100 \\" "\n"
+            r"\hline" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_am = extract_tables_and_segments(all_mr_header)
+        self.assertTrue(tbls_am[0].render_valid)
+        self.assertTrue(tbls_am[0].grid_strict_valid)
+        self.assertFalse(tbls_am[0].has_row_overflow)
+
+        # 3d. Group C: nil row `- & - & - \\` preserved cleanly
+        nil_row_latex = (
+            r"\begin{tabular}{|c|c|c|}" "\n"
+            r"ที่ & รายการ & จำนวน \\" "\n"
+            r"- & - & - \\" "\n"
+            r"1 & ก & 10 \\" "\n"
+            r"\end{tabular}"
+        )
+        _, tbls_nil = extract_tables_and_segments(nil_row_latex)
+        self.assertTrue(tbls_nil[0].render_valid)
+        self.assertTrue(tbls_nil[0].grid_strict_valid)
+        self.assertEqual(len(tbls_nil[0].rows), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

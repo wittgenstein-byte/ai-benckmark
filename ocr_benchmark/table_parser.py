@@ -10,6 +10,7 @@ from html.parser import HTMLParser
 from typing import Any
 
 from ocr_benchmark.normalize import (
+    _UNWRAP_1ARG_START_RE,
     clean_latex_inline_markup,
     clean_ocr_eval_artifacts,
     normalize_thai_chars,
@@ -26,10 +27,25 @@ _LATEX_TABLE_ENV_WRAPPER_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _MULTICOLUMN_RE = re.compile(r"^\s*\\multicolumn\s*\{(\d+)\}\s*\{")
-_MULTIROW_RE = re.compile(r"^\s*\\multirow(?:\s*\[[^\]]*\])?\s*\{(\d+)\}\s*\{")
+_MULTIROW_RE = re.compile(r"^\s*\\multirow(?:\s*\[[^\]]*\])?\s*\{(-?\d+)\}\s*(\{|[ *=])")
 _MAKECELL_START_RE = re.compile(r"\\(?:makecell|thead)(?:\s*\[[^\]]*\])?\s*\{")
 _HLINE_TOKEN_RE = re.compile(r"\\(?:hline|toprule|midrule|bottomrule)\b")
 _CLINE_TOKEN_RE = re.compile(r"\\(?:cline|cmidrule(?:\([^)]*\))?)\s*\{[^}]*\}")
+_LONGTABLE_SECTION_RE = re.compile(r"\\(?:endfirsthead|endhead|endfoot|endlastfoot|kill)\b", flags=re.IGNORECASE)
+_LONGTABLE_REPEAT_HEAD_RE = re.compile(r"\\endfirsthead\b.*?\\endhead\b", flags=re.IGNORECASE | re.DOTALL)
+_LONGTABLE_REPEAT_FOOT_RE = re.compile(r"\\endfoot\b.*?\\endlastfoot\b", flags=re.IGNORECASE | re.DOTALL)
+_CELL_LEADING_STYLE_RE = re.compile(
+    r"^(?:\s*\\(?:rowcolor|cellcolor)(?:\s*\[[^\]]*\])?\s*\{[^}]*\}|\s*\\(?:centering|raggedright|raggedleft|noindent)\b)+",
+    flags=re.IGNORECASE,
+)
+_INNER_ENV_BEGIN_RE = re.compile(
+    r"\\begin\{(tabular\*?|tabularx|array|matrix|pmatrix|bmatrix|vmatrix|Bmatrix|Vmatrix|aligned|align\*?|cases|split|gathered|subarray)\}",
+    flags=re.IGNORECASE,
+)
+_INNER_ENV_END_RE = re.compile(
+    r"\\end\{(tabular\*?|tabularx|array|matrix|pmatrix|bmatrix|vmatrix|Bmatrix|Vmatrix|aligned|align\*?|cases|split|gathered|subarray)\}",
+    flags=re.IGNORECASE,
+)
 _ROW_END_RE = re.compile(r"\\\\(?:\*?\s*\[[^\]]*\])?|\\tabularnewline\b")
 _HTML_TABLE_BLOCK_RE = re.compile(r"<table\b[^>]*>.*?</table>", flags=re.IGNORECASE | re.DOTALL)
 _MD_SEP_LINE_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-*:?\s*\|?\s*$")
@@ -245,23 +261,27 @@ def validate_table_grid(
         row_max_extents.append(max_ext)
         row_filled_slots.append(filled)
 
+    eff_widths = [
+        (filled if filled == max_ext else max_ext)
+        for max_ext, filled in zip(row_max_extents, row_filled_slots)
+        if max_ext > 0
+    ]
+    if eff_widths:
+        counts = Counter(eff_widths)
+        header_w = eff_widths[0]
+        modal_cols = max(
+            counts.keys(),
+            key=lambda w: (counts[w], 1 if w == header_w else 0, -w),
+        )
+    else:
+        modal_cols = 0
+
     if declared_cols is not None and declared_cols > 0:
         target_cols = declared_cols
+        if modal_cols > 0 and modal_cols != declared_cols:
+            notes.append(f"colspec_mismatch:declared={declared_cols},modal={modal_cols}")
     else:
-        eff_widths = [
-            (filled if filled == max_ext else max_ext)
-            for max_ext, filled in zip(row_max_extents, row_filled_slots)
-            if max_ext > 0
-        ]
-        if eff_widths:
-            counts = Counter(eff_widths)
-            header_w = eff_widths[0]
-            target_cols = max(
-                counts.keys(),
-                key=lambda w: (counts[w], 1 if w == header_w else 0, -w),
-            )
-        else:
-            target_cols = 0
+        target_cols = modal_cols
 
     overflow_rows: list[int] = []
     underflow_rows: list[int] = []
@@ -341,16 +361,45 @@ def join_thai_multiline_fragments(fragments: list[str], join_mode: str = "smart_
 
 
 def _protect_inner_latex_cell_commands(body: str) -> str:
-    """Protect escaped `\\&` and `\\\\` nested inside braces (e.g. `\\makecell{a \\\\ b}`)."""
-    # Unwrap \makecell{...} / \thead{...} first by replacing internal \\ with sentinel
+    """Protect escaped `\\&`, nested environments, and `\\\\` nested inside braces/inner envs."""
+    # Unwrap \makecell{...} / \thead{...} and nested tabular/matrix envs by replacing internal \\ with sentinel
     out: list[str] = []
     i = 0
     n = len(body)
     brace_depth = 0
+    inner_env_depth = 0
     while i < n:
+        m_env_begin = _INNER_ENV_BEGIN_RE.match(body, i)
+        if m_env_begin:
+            inner_env_depth += 1
+            next_pos = m_env_begin.end()
+            env_low = m_env_begin.group(1).lower()
+            if env_low in {"tabular", "tabular*", "tabularx", "array"}:
+                req_b = 2 if env_low in {"tabular*", "tabularx"} else 1
+                next_pos = _skip_optional_bracket_and_braces(body, next_pos, req_b)
+            out.append(" ")
+            i = next_pos
+            continue
+        m_env_end = _INNER_ENV_END_RE.match(body, i)
+        if m_env_end and inner_env_depth > 0:
+            inner_env_depth -= 1
+            out.append(" ")
+            i = m_env_end.end()
+            continue
+        if body[i : i + 2] == "\\\\":
+            if brace_depth > 0 or inner_env_depth > 0:
+                out.append(_INNER_NL_SENTINEL)
+            else:
+                out.append("\\\\")
+            i += 2
+            continue
         if body[i : i + 2] == r"\&":
             out.append(_ESC_AMP_SENTINEL)
             i += 2
+            continue
+        if inner_env_depth > 0 and body[i] == "&":
+            out.append(" ")
+            i += 1
             continue
         if brace_depth == 0:
             m = _MAKECELL_START_RE.match(body, i)
@@ -358,7 +407,7 @@ def _protect_inner_latex_cell_commands(body: str) -> str:
                 res = read_balanced_braces(body, m.end() - 1)
                 if res is not None:
                     inner, next_idx = res
-                    inner_safe = _ROW_END_RE.sub(_INNER_NL_SENTINEL, inner)
+                    inner_safe = _ROW_END_RE.sub(_INNER_NL_SENTINEL, inner).replace(r"\&", _ESC_AMP_SENTINEL)
                     out.append(inner_safe)
                     i = next_idx
                     continue
@@ -371,10 +420,6 @@ def _protect_inner_latex_cell_commands(body: str) -> str:
             brace_depth += 1
         elif ch == "}":
             brace_depth = max(0, brace_depth - 1)
-        elif ch == "\\" and i + 1 < n and body[i + 1] == "\\" and brace_depth > 0:
-            out.append(_INNER_NL_SENTINEL)
-            i += 2
-            continue
         out.append(ch)
         i += 1
     return "".join(out)
@@ -388,6 +433,10 @@ def _split_top_level_ampersands(row_str: str) -> list[str]:
     i = 0
     n = len(row_str)
     while i < n:
+        if row_str[i : i + 2] == "\\\\":
+            cur.append("\\\\")
+            i += 2
+            continue
         ch = row_str[i]
         if ch == "\\" and i + 1 < n and row_str[i + 1] in "{}&":
             cur.append(row_str[i : i + 2])
@@ -415,7 +464,8 @@ def _parse_latex_cell_meta(raw_cell: str) -> tuple[list[str], int, int]:
     colspan = 1
 
     # Unwrap \multicolumn{n}{align}{content} and \multirow{n}{width}{content} (in either nesting order)
-    for _ in range(3):
+    for _ in range(4):
+        text = _CELL_LEADING_STYLE_RE.sub("", text).strip()
         mc_m = _MULTICOLUMN_RE.match(text)
         if mc_m:
             colspan = max(colspan, int(mc_m.group(1)))
@@ -430,10 +480,20 @@ def _parse_latex_cell_meta(raw_cell: str) -> tuple[list[str], int, int]:
                     continue
         mr_m = _MULTIROW_RE.match(text)
         if mr_m:
-            rowspan = max(rowspan, int(mr_m.group(1)))
-            width_res = read_balanced_braces(text, mr_m.end() - 1)
-            if width_res is not None:
-                _, after_width = width_res
+            raw_rs = int(mr_m.group(1))
+            if raw_rs > 0:
+                rowspan = max(rowspan, raw_rs)
+            width_token = mr_m.group(2)
+            width_ok = False
+            after_width = mr_m.end()
+            if width_token == "{":
+                width_res = read_balanced_braces(text, mr_m.end() - 1)
+                if width_res is not None:
+                    _, after_width = width_res
+                    width_ok = True
+            else:
+                width_ok = True
+            if width_ok:
                 while after_width < len(text) and text[after_width].isspace():
                     after_width += 1
                 if after_width < len(text) and text[after_width] == "[":
@@ -446,6 +506,14 @@ def _parse_latex_cell_meta(raw_cell: str) -> tuple[list[str], int, int]:
                 if content_res is not None:
                     text = content_res[0].strip()
                     continue
+        wrap_m = _UNWRAP_1ARG_START_RE.match(text)
+        if wrap_m:
+            wrap_res = read_balanced_braces(text, wrap_m.end() - 1)
+            if wrap_res is not None and wrap_res[1] == len(text):
+                inner_wrap = wrap_res[0]
+                if "\\multirow" in inner_wrap or "\\multicolumn" in inner_wrap:
+                    text = inner_wrap.strip()
+                    continue
         break
 
     text = text.replace(_ESC_AMP_SENTINEL, r"\&")
@@ -453,9 +521,97 @@ def _parse_latex_cell_meta(raw_cell: str) -> tuple[list[str], int, int]:
     return frags, rowspan, colspan
 
 
-_LATEX_SINGLE_COL_LETTERS = frozenset("lcrXSLCRYdQpmbPMBwW")
-_LATEX_ONE_ARG_COL_LETTERS = frozenset("pmbPMBS")
-_LATEX_TWO_ARG_COL_LETTERS = frozenset("wW")
+def _consume_colspec_token(colspec: str, i: int) -> tuple[int, int]:
+    """Consume one LaTeX column specifier token starting at `i`; return `(cols_added, next_idx)`."""
+    n = len(colspec)
+    ch = colspec[i]
+    if ch.isspace() or ch in "|:":
+        return 0, i + 1
+    if ch == "\\":
+        if i + 1 < n and colspec[i + 1].isalpha():
+            j = i + 1
+            while j < n and colspec[j].isalpha():
+                j += 1
+            while j < n:
+                k = j
+                while k < n and colspec[k].isspace():
+                    k += 1
+                if k < n and colspec[k] == "{":
+                    arg_res = read_balanced_braces(colspec, k)
+                    if arg_res is None:
+                        break
+                    j = arg_res[1]
+                else:
+                    break
+            return 0, j
+        return 0, min(n, i + 2)
+    if ch == "*":
+        j = i + 1
+        while j < n and colspec[j].isspace():
+            j += 1
+        if j < n and colspec[j] == "{":
+            rep_res = read_balanced_braces(colspec, j)
+            if rep_res is None:
+                return 0, j
+            rep_str, j = rep_res
+            try:
+                reps = max(0, int(rep_str.strip()))
+            except ValueError:
+                reps = 0
+        elif j < n and colspec[j].isdigit():
+            reps = int(colspec[j])
+            j += 1
+        else:
+            return 0, j
+        while j < n and colspec[j].isspace():
+            j += 1
+        if j < n and colspec[j] == "{":
+            sub_res = read_balanced_braces(colspec, j)
+            if sub_res is None:
+                return 0, j
+            sub_spec, j = sub_res
+            sub_cnt = _parse_latex_colspec_count(sub_spec) or 0
+        elif j < n:
+            sub_cnt, j = _consume_colspec_token(colspec, j)
+        else:
+            sub_cnt = 0
+        return reps * sub_cnt, j
+    if ch in "@!><":
+        j = i + 1
+        while j < n and colspec[j].isspace():
+            j += 1
+        if j < n and colspec[j] == "{":
+            mod_res = read_balanced_braces(colspec, j)
+            if mod_res is not None:
+                j = mod_res[1]
+        return 0, j
+    if ch.isalpha():
+        j = i + 1
+        while j < n and colspec[j].isspace():
+            j += 1
+        if j < n and colspec[j] == "[":
+            close_sq = colspec.find("]", j + 1)
+            if close_sq != -1:
+                j = close_sq + 1
+                while j < n and colspec[j].isspace():
+                    j += 1
+        max_braces = 3 if ch == "D" else (2 if ch in {"w", "W"} else 1)
+        for _ in range(max_braces):
+            while j < n and colspec[j].isspace():
+                j += 1
+            if j < n and colspec[j] == "{":
+                arg_res = read_balanced_braces(colspec, j)
+                if arg_res is None:
+                    break
+                j = arg_res[1]
+            else:
+                break
+        return 1, j
+    if ch == "{":
+        grp_res = read_balanced_braces(colspec, i)
+        if grp_res is not None:
+            return 0, grp_res[1]
+    return 0, i + 1
 
 
 def _parse_latex_colspec_count(colspec: str) -> int | None:
@@ -466,67 +622,9 @@ def _parse_latex_colspec_count(colspec: str) -> int | None:
     i = 0
     n = len(colspec)
     while i < n:
-        ch = colspec[i]
-        if ch.isspace() or ch in "|!:":
-            i += 1
-            continue
-        if ch == "*":
-            i += 1
-            while i < n and colspec[i].isspace():
-                i += 1
-            rep_res = read_balanced_braces(colspec, i)
-            if rep_res is None:
-                continue
-            rep_str, i = rep_res
-            while i < n and colspec[i].isspace():
-                i += 1
-            sub_res = read_balanced_braces(colspec, i)
-            if sub_res is None:
-                continue
-            sub_spec, i = sub_res
-            try:
-                reps = max(0, int(rep_str.strip()))
-            except ValueError:
-                reps = 0
-            sub_cnt = _parse_latex_colspec_count(sub_spec) or 0
-            count += reps * sub_cnt
-            continue
-        if ch in "@!><":
-            i += 1
-            while i < n and colspec[i].isspace():
-                i += 1
-            mod_res = read_balanced_braces(colspec, i)
-            if mod_res is not None:
-                i = mod_res[1]
-            continue
-        if ch in _LATEX_SINGLE_COL_LETTERS:
-            count += 1
-            i += 1
-            while i < n and colspec[i].isspace():
-                i += 1
-            if i < n and colspec[i] == "[":
-                close_sq = colspec.find("]", i + 1)
-                if close_sq != -1:
-                    i = close_sq + 1
-                    while i < n and colspec[i].isspace():
-                        i += 1
-            n_braces = 2 if ch in _LATEX_TWO_ARG_COL_LETTERS else (1 if ch in _LATEX_ONE_ARG_COL_LETTERS else 0)
-            if ch == "Q" and i < n and colspec[i] == "{":
-                n_braces = 1
-            for _ in range(n_braces):
-                while i < n and colspec[i].isspace():
-                    i += 1
-                arg_res = read_balanced_braces(colspec, i)
-                if arg_res is None:
-                    break
-                i = arg_res[1]
-            continue
-        if ch == "{":
-            grp_res = read_balanced_braces(colspec, i)
-            if grp_res is not None:
-                i = grp_res[1]
-                continue
-        i += 1
+        added, next_i = _consume_colspec_token(colspec, i)
+        count += added
+        i = next_i if next_i > i else i + 1
     return count if count > 0 else None
 
 
@@ -534,15 +632,16 @@ def _extract_latex_header_braces(text: str, pos: int, required_braces: int) -> t
     n = len(text)
     cur = pos
     captured: list[str] = []
-    while cur < n and text[cur].isspace():
-        cur += 1
-    if cur < n and text[cur] == "[":
-        close_sq = text.find("]", cur + 1)
-        if close_sq != -1:
-            cur = close_sq + 1
     for _ in range(required_braces):
         while cur < n and text[cur].isspace():
             cur += 1
+        while cur < n and text[cur] == "[":
+            close_sq = text.find("]", cur + 1)
+            if close_sq == -1:
+                break
+            cur = close_sq + 1
+            while cur < n and text[cur].isspace():
+                cur += 1
         res = read_balanced_braces(text, cur)
         if res is None:
             break
@@ -579,6 +678,15 @@ class _PhysicalLaTeXRow:
     had_rule_before: bool
 
 
+@dataclass
+class _ActiveLaTeXSpan:
+    cell: TableCell
+    c0: int
+    cs: int
+    max_extra: int
+    actual_extra: int = 0
+
+
 def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> ParsedTable:
     """Parse a LaTeX tabular/longtable/array environment into a merged 2D ParsedTable."""
     notes: list[str] = []
@@ -587,6 +695,7 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         return validate_table_grid([], source_format="latex", parse_ok=False, base_notes=["missing_begin_tabular"])
 
     env_name = m.group(1)
+    is_longtable = env_name.lower() == "longtable"
     required_braces = 2 if env_name.lower() in {"tabular*", "tabularx"} else 1
     body_start, header_braces = _extract_latex_header_braces(raw_block, m.end(), required_braces)
     declared_cols = _parse_latex_colspec_count(header_braces[-1]) if len(header_braces) >= required_braces else None
@@ -598,16 +707,27 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         body = raw_block[body_start:]
         notes.append("unclosed_latex_environment")
 
+    if is_longtable:
+        body = _LONGTABLE_REPEAT_HEAD_RE.sub(r"\\hline ", body)
+        body = _LONGTABLE_REPEAT_FOOT_RE.sub("", body)
+
     safe_body = _protect_inner_latex_cell_commands(body)
     raw_segments = _ROW_END_RE.split(safe_body)
 
     phys_rows: list[_PhysicalLaTeXRow] = []
     pending_rule = False
+    rem_phys_rowspan = 0
     for seg in raw_segments:
-        had_rule = pending_rule or bool(_HLINE_TOKEN_RE.search(seg))
+        had_rule = (
+            pending_rule
+            or bool(_HLINE_TOKEN_RE.search(seg))
+            or bool(_CLINE_TOKEN_RE.search(seg))
+            or bool(_LONGTABLE_SECTION_RE.search(seg))
+        )
         pending_rule = False
         cleaned_seg = _HLINE_TOKEN_RE.sub("", seg)
         cleaned_seg = _CLINE_TOKEN_RE.sub("", cleaned_seg)
+        cleaned_seg = _LONGTABLE_SECTION_RE.sub("", cleaned_seg)
         cleaned_seg = _LATEX_TABLE_ENV_WRAPPER_RE.sub("", cleaned_seg).strip()
         if not cleaned_seg:
             if had_rule and phys_rows:
@@ -615,16 +735,23 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
             continue
         raw_cells = _split_top_level_ampersands(cleaned_seg)
         parsed_cells = [_parse_latex_cell_meta(rc) for rc in raw_cells]
-        # Skip rows where every cell is completely empty after cleanup
-        has_any_text = any(
-            join_thai_multiline_fragments(frags, join_mode=join_mode)
+        if is_longtable and len(raw_cells) == 1 and re.match(r"^\s*\\caption\*?\s*(?:\[[^\]]*\])?\s*\{", raw_cells[0]):
+            if declared_cols and declared_cols > 1:
+                parsed_cells[0] = (parsed_cells[0][0], parsed_cells[0][1], declared_cols)
+        has_raw_content = any(
+            normalize_thai_chars(clean_latex_inline_markup(" ".join(frags)))
             for frags, _, _ in parsed_cells
-        )
-        if not has_any_text:
+        ) or any(rs > 1 or cs > 1 for _, rs, cs in parsed_cells)
+        is_spanned_shadow_row = rem_phys_rowspan > 0 and len(parsed_cells) > 1
+        if not has_raw_content and not is_spanned_shadow_row:
             if had_rule:
                 pending_rule = True
             continue
-        phys_rows.append(_PhysicalLaTeXRow(cells=parsed_cells, had_rule_before=had_rule))
+        phys_rows.append(_PhysicalLaTeXRow(cells=parsed_cells, had_rule_before=(had_rule or is_spanned_shadow_row)))
+        rem_phys_rowspan = max(
+            max(0, rem_phys_rowspan - 1),
+            max((rs - 1 for _, rs, _ in parsed_cells), default=0),
+        )
 
     if not phys_rows:
         return ParsedTable(rows=[], source_format="latex", is_valid=False, validation_notes=notes + ["empty_table"])
@@ -648,14 +775,15 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         starts_new_item = bool(curr_texts and re.match(r"^\s*(?:\d+[.)]|\(\d+\))", curr_texts[0]))
 
         should_merge = False
-        if not prow.had_rule_before and curr_width == prev_width:
-            if col0_not_covered_and_empty:
+        if not prow.had_rule_before and curr_width == prev_width and not covered_cols and any(curr_raw_clean):
+            min_empty_needed = (len(unspanned_indices) + 1) // 2
+            if col0_not_covered_and_empty and unspanned_raw_empty >= min_empty_needed:
                 should_merge = True
             elif (
                 not starts_new_item
                 and unspanned_raw_empty > 0
                 and len(unspanned_indices) >= 2
-                and unspanned_raw_empty >= max(1, len(unspanned_indices) // 2)
+                and unspanned_raw_empty >= min_empty_needed
             ):
                 should_merge = True
         if should_merge:
@@ -665,7 +793,6 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
 
     # Build final TableCell rows
     final_rows: list[list[TableCell]] = []
-    row_widths: list[int] = []
     for grp in logical_groups:
         num_c = len(grp[0].cells)
         col_frags: list[list[str]] = [[] for _ in range(num_c)]
@@ -679,41 +806,102 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
                 col_frags[c_idx].extend(frags)
 
         row_cells: list[TableCell] = []
-        width = 0
         for c_idx in range(num_c):
             merged_txt = join_thai_multiline_fragments(col_frags[c_idx], join_mode=join_mode)
             rs = col_rowspans[c_idx]
             cs = col_colspans[c_idx]
             row_cells.append(TableCell(text=merged_txt, rowspan=rs, colspan=cs, is_header=(len(final_rows) == 0)))
-            width += max(1, cs)
         final_rows.append(row_cells)
-        row_widths.append(width)
 
-    # In LaTeX, \multirow rows still include empty `&` cell placeholders, so row widths equal sum(colspan).
-    # Also note: for TEDS HTML tree consistency, strip empty placeholder cells shadowed by an active rowspan!
-    active_rowspans: dict[int, int] = {}
+    # Resolve 2D \multirow spans: strip empty shadowed placeholders, handle HTML-style omitted `&`,
+    # and clamp line-height \multirow{k} values when the following row places real content in that column.
+    raw_widths = [sum(max(1, c.colspan) for c in r) for r in final_rows if r]
+    if raw_widths:
+        w_counts = Counter(raw_widths)
+        modal_raw_w = max(w_counts.keys(), key=lambda w: (w_counts[w], 1 if w == raw_widths[0] else 0, -w))
+    else:
+        modal_raw_w = 0
+    ref_cols = declared_cols if (declared_cols and declared_cols > 0) else modal_raw_w
+
+    active_spans: list[_ActiveLaTeXSpan] = []
     cleaned_rows: list[list[TableCell]] = []
     for row in final_rows:
-        kept_cells: list[TableCell] = []
-        c_cursor = 0
-        for cell in row:
+        placed: list[tuple[int, int, TableCell]] = []
+        implicit_omitted_cols: set[int] = set()
+        c_pos = 0
+        idx = 0
+        eff_w = sum(max(1, c.colspan) for c in row)
+        span_at_c0 = {sp.c0: sp for sp in active_spans}
+
+        while idx < len(row) or any(sp.c0 >= c_pos for sp in active_spans):
+            if c_pos in span_at_c0:
+                sp = span_at_c0[c_pos]
+                if (
+                    ref_cols > 0
+                    and eff_w + sp.cs <= ref_cols
+                    and (idx >= len(row) or bool(row[idx].text.strip()) or row[idx].rowspan > 1)
+                ):
+                    implicit_omitted_cols.update(range(sp.c0, sp.c0 + sp.cs))
+                    eff_w += sp.cs
+                    c_pos += sp.cs
+                    continue
+            if idx >= len(row):
+                break
+            cell = row[idx]
             cs = max(1, cell.colspan)
-            rs = max(1, cell.rowspan)
-            is_shadow = (
-                all(active_rowspans.get(c_cursor + dc, 0) > 0 for dc in range(cs))
-                and not cell.text.strip()
-            )
-            if rs > 1:
-                for dc in range(cs):
-                    active_rowspans[c_cursor + dc] = max(active_rowspans.get(c_cursor + dc, 0), rs)
-            if not is_shadow:
-                kept_cells.append(cell)
-            c_cursor += cs
-        cleaned_rows.append(kept_cells if kept_cells else row)
-        for k in list(active_rowspans.keys()):
-            active_rowspans[k] -= 1
-            if active_rowspans[k] <= 0:
-                del active_rowspans[k]
+            placed.append((c_pos, cs, cell))
+            c_pos += cs
+            idx += 1
+
+        empty_cell_cols: set[int] = set()
+        for c_start, cs, cell in placed:
+            if not cell.text.strip() and cell.rowspan <= 1:
+                empty_cell_cols.update(range(c_start, c_start + cs))
+
+        continuing_spans: list[_ActiveLaTeXSpan] = []
+        continuing_shadow_cols: set[int] = set()
+        for sp in active_spans:
+            sp_cols = range(sp.c0, sp.c0 + sp.cs)
+            if all(c in implicit_omitted_cols or c in empty_cell_cols for c in sp_cols):
+                sp.actual_extra += 1
+                continuing_shadow_cols.update(c for c in sp_cols if c in empty_cell_cols)
+                if sp.actual_extra >= sp.max_extra:
+                    sp.cell.rowspan = 1 + sp.actual_extra
+                else:
+                    continuing_spans.append(sp)
+            else:
+                sp.cell.rowspan = 1 + sp.actual_extra
+
+        kept_cells: list[TableCell] = []
+        had_shadow = bool(continuing_shadow_cols or implicit_omitted_cols)
+        next_active = list(continuing_spans)
+        for c_start, cs, cell in placed:
+            cell_cols = list(range(c_start, c_start + cs))
+            shadowed_cnt = sum(1 for c in cell_cols if c in continuing_shadow_cols)
+            if not cell.text.strip() and cell.rowspan <= 1 and shadowed_cnt > 0:
+                if shadowed_cnt < cs:
+                    kept_cells.append(
+                        TableCell(
+                            text=cell.text,
+                            rowspan=1,
+                            colspan=cs - shadowed_cnt,
+                            is_header=cell.is_header,
+                        )
+                    )
+                continue
+            kept_cells.append(cell)
+            if cell.rowspan > 1:
+                next_active.append(
+                    _ActiveLaTeXSpan(cell=cell, c0=c_start, cs=cs, max_extra=cell.rowspan - 1)
+                )
+
+        next_active.sort(key=lambda sp: sp.c0)
+        active_spans = next_active
+        cleaned_rows.append(kept_cells if (kept_cells or had_shadow) else row)
+
+    if is_closed:
+        for sp in active_spans:
+            sp.cell.rowspan = 1 + sp.actual_extra
 
     return validate_table_grid(
         rows=cleaned_rows,
