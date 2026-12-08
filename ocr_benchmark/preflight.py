@@ -9,17 +9,29 @@ import re
 import shutil
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
+from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
 from ocr_benchmark.lifecycle import _read_linux_available_memory_gb, measure_dir_size_gb
 
 
-def _probe_hf_repo(repo_id: str, hf_token: str | None = None, timeout_s: float = 3.0) -> tuple[bool, str]:
-    """Check whether `repo_id` exists and is reachable/accessible on Hugging Face Hub."""
-    url = f"https://huggingface.co/api/models/{repo_id}"
+def _probe_hf_repo(
+    repo_id: str,
+    hf_token: str | None = None,
+    timeout_s: float = 3.0,
+    revision: str | None = None,
+) -> tuple[bool, str]:
+    """Check whether `repo_id` (and optional `revision`) exists on Hugging Face Hub."""
+    if revision and revision not in {"main", ""}:
+        rev_q = urllib.parse.quote(revision, safe="")
+        url = f"https://huggingface.co/api/models/{repo_id}/revision/{rev_q}"
+    else:
+        url = f"https://huggingface.co/api/models/{repo_id}"
     headers = {"User-Agent": "thai-ocr-benchmark-preflight/1.0"}
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -219,6 +231,7 @@ def run_preflight_checks(
     use_docker: bool = True,
     hf_token: str | None = None,
     probe_docker_cuda: bool = True,
+    hw_info: HardwareInfo | None = None,
 ) -> dict[str, Any]:
     """Run non-destructive readiness checks across host memory, disk, vLLM CUDA, engines, and HF repos."""
     data_dir = Path(bench_config.data_dir)
@@ -227,6 +240,14 @@ def run_preflight_checks(
     free_disk_gb = round(disk.free / (1024**3), 2)
     avail_ram_gb = _read_linux_available_memory_gb()
     avail_ram_rounded = round(avail_ram_gb, 2) if avail_ram_gb is not None else None
+    hw = hw_info or detect_hardware_info()
+
+    if hw.memory_mode == "discrete" and hw.gpu_mem_total_gb > 0:
+        effective_mem_gb: float | None = hw.gpu_mem_free_gb
+        mem_label = f"GPU VRAM Free ({hw.gpu_name or 'GPU'})"
+    else:
+        effective_mem_gb = avail_ram_gb if avail_ram_gb is not None else (hw.gpu_mem_free_gb if hw.memory_mode == "unified" else None)
+        mem_label = "MemAvailable"
 
     vllm_image = os.environ.get("VLLM_DOCKER_IMAGE", "ocr-vllm-spark:latest")
     docker_check: dict[str, Any]
@@ -246,15 +267,15 @@ def run_preflight_checks(
         min_bf16 = spec.engine_options.get("min_free_mem_gb_for_bf16")
         mem_ok = True
 
-        if min_bf16 is not None and avail_ram_gb is not None:
+        if min_bf16 is not None and effective_mem_gb is not None:
             try:
                 threshold_gb = float(min_bf16)
             except (TypeError, ValueError):
                 threshold_gb = 0.0
-            if threshold_gb > 0 and avail_ram_gb < threshold_gb:
+            if threshold_gb > 0 and effective_mem_gb < threshold_gb:
                 mem_ok = False
                 notes.append(
-                    f"MemAvailable={avail_ram_gb:.1f}GB < {threshold_gb:.1f}GB required for BF16 {active_repo} — free unified memory before running"
+                    f"{mem_label}={effective_mem_gb:.1f}GB < {threshold_gb:.1f}GB required for BF16 {active_repo} — free memory before running"
                 )
 
         if spec.container_group == "vllm-spark":
@@ -266,7 +287,10 @@ def run_preflight_checks(
         repo_ok = True
         repo_detail = "local asset / built-in"
         if active_repo:
-            repo_ok, repo_detail = _probe_hf_repo(active_repo, hf_token=hf_token)
+            if spec.revision and spec.revision != "main":
+                repo_ok, repo_detail = _probe_hf_repo(active_repo, hf_token=hf_token, revision=spec.revision)
+            else:
+                repo_ok, repo_detail = _probe_hf_repo(active_repo, hf_token=hf_token)
 
         model_ok = bool(engine_probe.get("ok")) and repo_ok and mem_ok
         if not model_ok:
@@ -277,6 +301,7 @@ def run_preflight_checks(
                 "engine_type": spec.engine_type,
                 "container_group": spec.container_group,
                 "hf_repo_id": active_repo,
+                "revision": spec.revision or "main",
                 "mem_ok": mem_ok,
                 "ok": model_ok,
                 "engine_ok": bool(engine_probe.get("ok")),
@@ -294,8 +319,11 @@ def run_preflight_checks(
     overall_ok = bool(docker_check.get("ok")) and disk_ok and all_models_ok
     return {
         "ok": overall_ok,
+        "hardware": asdict(hw),
         "system": {
             "avail_ram_gb": avail_ram_rounded,
+            "gpu_mem_free_gb": hw.gpu_mem_free_gb,
+            "memory_mode": hw.memory_mode,
             "free_disk_gb": free_disk_gb,
             "ephemeral_cache_gb": ephemeral_gb,
             "disk_ok": disk_ok,

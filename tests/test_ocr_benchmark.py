@@ -1791,9 +1791,11 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertIn("RowCons (%)", rep_md)
             self.assertIn("| 0 / 0 | - | - | - | - |", rep_md)
             leaderboard = json.loads(written["leaderboard_json"].read_text(encoding="utf-8"))
+            from ocr_benchmark._editdist import safe_package_version
+
             metadata = leaderboard["metadata"]
-            self.assertEqual(metadata["pythainlp_version"], version("pythainlp"))
-            self.assertEqual(metadata["rapidfuzz_version"], version("rapidfuzz"))
+            self.assertEqual(metadata["pythainlp_version"], safe_package_version("pythainlp"))
+            self.assertEqual(metadata["rapidfuzz_version"], safe_package_version("rapidfuzz"))
             self.assertEqual(metadata["generated_at_utc"], leaderboard["generated_at_utc"])
             self.assertEqual(datetime.fromisoformat(metadata["generated_at_utc"]).utcoffset(), timedelta(0))
 
@@ -1990,6 +1992,273 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
         self.assertTrue(tbls_nil[0].render_valid)
         self.assertTrue(tbls_nil[0].grid_strict_valid)
         self.assertEqual(len(tbls_nil[0].rows), 3)
+
+
+class TestMultiMachineDecoupling(unittest.TestCase):
+    def test_discrete_vs_unified_memory_clamping_and_preflight(self) -> None:
+        from ocr_benchmark.hardware import HardwareInfo, resolve_hardware_profile_name
+        from ocr_benchmark.lifecycle import _clamp_vllm_args_to_available_memory
+        from ocr_benchmark.preflight import run_preflight_checks
+
+        discrete_a2000 = HardwareInfo(
+            hostname="tensor-node01",
+            arch="amd64",
+            os_name="Linux",
+            gpu_detected=True,
+            gpu_name="NVIDIA RTX A2000 12GB",
+            gpu_count=1,
+            driver_version="610.57.04",
+            memory_mode="discrete",
+            gpu_mem_total_gb=12.0,
+            gpu_mem_free_gb=11.95,
+            gpu_mem_avail_ratio=11.95 / 12.0,
+            sys_ram_total_gb=64.0,
+            sys_ram_avail_gb=12.0,
+        )
+        # Host RAM is 81% busy, but GPU VRAM is 99.6% free -> must NOT clamp 0.80
+        clamped = _clamp_vllm_args_to_available_memory(
+            ["--gpu-memory-utilization", "0.80"],
+            hw_info=discrete_a2000,
+        )
+        self.assertEqual(clamped[1], "0.80")
+        self.assertEqual(resolve_hardware_profile_name("auto", discrete_a2000), "a2000-12gb")
+
+        unified_gb10 = HardwareInfo(
+            hostname="megacube",
+            arch="arm64",
+            os_name="Linux",
+            gpu_detected=True,
+            gpu_name="NVIDIA GB10",
+            gpu_count=1,
+            driver_version="580.95.05",
+            memory_mode="unified",
+            gpu_mem_total_gb=120.0,
+            gpu_mem_free_gb=60.0,
+            gpu_mem_avail_ratio=0.50,
+            sys_ram_total_gb=120.0,
+            sys_ram_avail_gb=60.0,
+        )
+        self.assertEqual(resolve_hardware_profile_name("auto", unified_gb10), "dgx-spark")
+        unified_clamped = _clamp_vllm_args_to_available_memory(
+            ["--gpu-memory-utilization", "0.85"],
+            avail_ratio=0.50,
+            hw_info=unified_gb10,
+        )
+        self.assertEqual(unified_clamped[1], "0.45")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bench_cfg = OCRBenchmarkConfig(data_dir=str(tmp_path / "data"), output_dir=str(tmp_path / "out"))
+            small_md = OCRModelSpec(
+                name="openthai-ocr-md-2.2",
+                display_name="OpenThai MD 2.2",
+                engine_type="openthai_md",
+                hf_repo_id="iapp/OpenThai2.2-OCR-Markdown-20261127",
+                revision="v2.2.2",
+                container_group="vllm-spark",
+            )
+            big_vlm = OCRModelSpec(
+                name="qwen36-35b-a3b-vlm",
+                display_name="Qwen 3.6",
+                engine_type="vllm_vision",
+                hf_repo_id="Qwen/Qwen3.6-35B-A3B",
+                container_group="vllm-spark",
+                engine_options={"min_free_mem_gb_for_bf16": 76},
+            )
+            valid_probe = {
+                "ok": True,
+                "cuda_available": True,
+                "device_count": 1,
+                "vllm_version": "0.32.0",
+                "transformers_version": "5.19.0",
+                "huggingface_hub_version": "1.25.0",
+                "detail": "CUDA OK",
+            }
+            with (
+                patch("ocr_benchmark.preflight._probe_vllm_docker_cuda", return_value=valid_probe),
+                patch("ocr_benchmark.preflight._probe_hf_repo", return_value=(True, "HTTP 200")),
+            ):
+                rep = run_preflight_checks(
+                    bench_cfg,
+                    [small_md, big_vlm],
+                    use_docker=True,
+                    hw_info=discrete_a2000,
+                )
+                self.assertFalse(rep["ok"])
+                self.assertTrue(rep["models"][0]["ok"])
+                self.assertFalse(rep["models"][1]["ok"])
+                self.assertIn("GPU VRAM Free", rep["models"][1]["notes"][0])
+
+    def test_hardware_profile_overlay_and_instance_tag(self) -> None:
+        from ocr_benchmark.config import apply_hardware_profile, apply_instance_tag
+
+        _, models = load_ocr_config("configs/ocr_models.yaml")
+        overlaid = apply_hardware_profile(models, "a2000-12gb", "configs/hardware_profiles.yaml")
+        tagged = apply_instance_tag({"openthai-ocr-md-2.2": overlaid["openthai-ocr-md-2.2"]}, "a2000")
+        self.assertIn("openthai-ocr-md-2.2@a2000", tagged)
+        spec = tagged["openthai-ocr-md-2.2@a2000"]
+        self.assertEqual(spec.base_model_name, "openthai-ocr-md-2.2")
+        self.assertEqual(spec.hardware_profile, "a2000-12gb")
+        self.assertEqual(spec.concurrency, 4)
+        self.assertEqual(spec.max_tokens, 4096)
+        args = spec.vllm_serve_args
+        self.assertEqual(args[args.index("--gpu-memory-utilization") + 1], "0.80")
+        self.assertEqual(args[args.index("--max-model-len") + 1], "8192")
+        self.assertEqual(args[args.index("--max-num-seqs") + 1], "4")
+        self.assertEqual(args[args.index("--served-model-name") + 1], "openthai-ocr-md-2.2@a2000")
+        self.assertIn("--enforce-eager", args)
+
+    def test_portable_paths_across_docker_linux_and_windows(self) -> None:
+        from ocr_benchmark.dataset import resolve_dataset_image_path
+        from ocr_benchmark.ui.server import BenchmarkUIController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "data" / "dataset_6"
+            img_dir = cache_dir / "images"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            img_file = img_dir / "000__form__doc1.png"
+            img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            resolved = resolve_dataset_image_path("/workspace/ocr_benchmark_data/dataset_6/images/000__form__doc1.png", cache_dir)
+            self.assertEqual(resolved.resolve(), img_file.resolve())
+
+            out_dir = tmp_path / "out"
+            diff_file = out_dir / "run_x" / "diff_images" / "m" / "all_pages" / "p.png"
+            diff_file.parent.mkdir(parents=True, exist_ok=True)
+            diff_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            ctrl = BenchmarkUIController(
+                bench_config=OCRBenchmarkConfig(data_dir=str(tmp_path / "data"), output_dir=str(out_dir)),
+                models={},
+            )
+            url = ctrl._to_media_url("/home/naravit/tensor_benchmark/ocr_benchmark_outputs/run_x/diff_images/m/all_pages/p.png")
+            self.assertEqual(url, "/api/media/out/run_x/diff_images/m/all_pages/p.png")
+
+    def test_cross_machine_export_and_merge_runs(self) -> None:
+        from ocr_benchmark.hardware import HardwareInfo
+        from ocr_benchmark.merge import export_run_bundle, merge_runs
+        from ocr_benchmark.runner import run_ocr_suite
+        from ocr_benchmark.ui.server import BenchmarkUIController
+
+        hw_dgx = HardwareInfo(
+            hostname="megacube",
+            arch="arm64",
+            os_name="Linux",
+            gpu_detected=True,
+            gpu_name="NVIDIA GB10",
+            gpu_count=1,
+            driver_version="580.95.05",
+            memory_mode="unified",
+            gpu_mem_total_gb=120.0,
+            gpu_mem_free_gb=80.0,
+            gpu_mem_avail_ratio=0.67,
+            sys_ram_total_gb=120.0,
+            sys_ram_avail_gb=80.0,
+        )
+        hw_a2000 = HardwareInfo(
+            hostname="tensor-node01",
+            arch="amd64",
+            os_name="Linux",
+            gpu_detected=True,
+            gpu_name="NVIDIA RTX A2000 12GB",
+            gpu_count=1,
+            driver_version="610.57.04",
+            memory_mode="discrete",
+            gpu_mem_total_gb=12.0,
+            gpu_mem_free_gb=11.9,
+            gpu_mem_avail_ratio=0.99,
+            sys_ram_total_gb=64.0,
+            sys_ram_avail_gb=48.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_a = OCRBenchmarkConfig(
+                sample_size=4,
+                warmup_pages=0,
+                checkpoint_every_n=2,
+                data_dir=str(tmp_path / "data_a"),
+                output_dir=str(tmp_path / "out_a"),
+                save_diff_images=True,
+                worst_k_images=2,
+            )
+            cfg_b = OCRBenchmarkConfig(
+                sample_size=4,
+                warmup_pages=0,
+                checkpoint_every_n=2,
+                data_dir=str(tmp_path / "data_b"),
+                output_dir=str(tmp_path / "out_b"),
+                save_diff_images=True,
+                worst_k_images=2,
+            )
+            m_a = OCRModelSpec(name="tesseract5-tha", display_name="Tesseract", engine_type="mock", concurrency=1)
+            m_b = OCRModelSpec(
+                name="openthai-ocr-md-2.2@a2000",
+                display_name="OpenThai MD 2.2 [@a2000]",
+                engine_type="mock",
+                base_model_name="openthai-ocr-md-2.2",
+                hardware_profile="a2000-12gb",
+                instance_tag="a2000",
+                concurrency=1,
+            )
+
+            with patch("ocr_benchmark.runner.detect_hardware_info", return_value=hw_dgx):
+                res_a = asyncio.run(
+                    run_ocr_suite(cfg_a, [m_a], run_id="run_dgx", backend_override="mock", use_docker=False, limit=4)
+                )
+            with patch("ocr_benchmark.runner.detect_hardware_info", return_value=hw_a2000):
+                res_b = asyncio.run(
+                    run_ocr_suite(cfg_b, [m_b], run_id="run_a2000", backend_override="mock", use_docker=False, limit=4)
+                )
+
+            bundle_tar = tmp_path / "bundles" / "a2000_bundle.tar.gz"
+            export_info = export_run_bundle(Path(res_b["run_dir"]), bundle_tar, model_names=["openthai-ocr-md-2.2@a2000"])
+            self.assertTrue(bundle_tar.exists())
+            self.assertEqual(export_info["models_exported"], ["openthai-ocr-md-2_2_a2000"])
+
+            merged_dir = tmp_path / "out_merged" / "run_combined"
+            merged = merge_runs(
+                [Path(res_a["run_dir"]), bundle_tar],
+                merged_dir,
+                OCRBenchmarkConfig(data_dir=str(tmp_path / "data_a"), output_dir=str(tmp_path / "out_merged")),
+            )
+            self.assertTrue(merged["mixed_hardware"])
+            self.assertEqual(merged["distinct_gpus"], ["NVIDIA GB10", "NVIDIA RTX A2000 12GB"])
+            self.assertEqual(set(merged["models_merged"]), {"tesseract5-tha", "openthai-ocr-md-2.2@a2000"})
+
+            rep_md = Path(merged["written"]["report_md"]).read_text(encoding="utf-8")
+            self.assertIn("[!WARNING]", rep_md)
+            self.assertIn("GPU / Host", rep_md)
+            self.assertIn("RTX A2000 12GB @tensor-node01", rep_md)
+
+            ctrl = BenchmarkUIController(
+                bench_config=OCRBenchmarkConfig(data_dir=str(tmp_path / "data_a"), output_dir=str(tmp_path / "out_merged")),
+                models={"tesseract5-tha": m_a},
+                initial_run_id="run_combined",
+            )
+            pages = ctrl.get_pages(run_id="run_combined", model_name="openthai-ocr-md-2.2@a2000")
+            self.assertEqual(len(pages["pages"]), 4)
+            self.assertTrue(pages["pages"][0]["diff_image_url"].startswith("/api/media/out/"))
+            diff = ctrl.get_page_diff(pages["pages"][0]["doc_id"], run_id="run_combined", model_name="openthai-ocr-md-2.2@a2000")
+            self.assertIsNotNone(diff)
+            self.assertTrue(diff["diff_image_url"].startswith("/api/media/out/"))
+
+            # Manifest mismatch must fail unless allow_partial_manifest=True
+            cfg_mismatch = OCRBenchmarkConfig(
+                sample_size=2,
+                sample_seed=99,
+                warmup_pages=0,
+                data_dir=str(tmp_path / "data_c"),
+                output_dir=str(tmp_path / "out_c"),
+                save_diff_images=False,
+            )
+            with patch("ocr_benchmark.runner.detect_hardware_info", return_value=hw_a2000):
+                res_c = asyncio.run(
+                    run_ocr_suite(cfg_mismatch, [m_b], run_id="run_c", backend_override="mock", use_docker=False, limit=2)
+                )
+            with self.assertRaises(ValueError):
+                merge_runs([Path(res_a["run_dir"]), Path(res_c["run_dir"])], tmp_path / "out_fail" / "run_bad", cfg_a)
 
 
 if __name__ == "__main__":

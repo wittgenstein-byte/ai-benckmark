@@ -180,8 +180,26 @@ class BenchmarkUIController:
             "gpus": gpus,
         }
 
+    def _available_model_names_for_run(self, run_dir: Path | None) -> list[str]:
+        names = list(self.models.keys())
+        seen = set(names)
+        if run_dir and run_dir.exists():
+            lb_path = run_dir / "leaderboard.json"
+            if lb_path.exists():
+                try:
+                    lb = json.loads(lb_path.read_text(encoding="utf-8"))
+                    for item in lb.get("models", []):
+                        m_name = str(item.get("model", {}).get("name", ""))
+                        if m_name and m_name not in seen:
+                            seen.add(m_name)
+                            names.append(m_name)
+                except Exception:
+                    pass
+        return names
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            run_dir = self._resolve_run_dir(None)
             return {
                 "is_running": self._is_running,
                 "paused": self._pause_event.is_set(),
@@ -189,6 +207,7 @@ class BenchmarkUIController:
                 "last_error": self._last_error,
                 "sample_size": self.bench_config.sample_size,
                 "models": list(self._model_states.values()),
+                "run_models": self._available_model_names_for_run(run_dir),
                 "system": self._host_telemetry(),
             }
 
@@ -220,13 +239,47 @@ class BenchmarkUIController:
         return {"run_id": run_dir.name, "commits": commits, "checkpoints": checkpoints}
 
     def _to_media_url(self, file_path: str | Path) -> str:
+        out_root = self._output_root().resolve()
+        data_root = self._data_root().resolve()
         p = Path(file_path).resolve()
-        for base_tag, root in (("out", self._output_root().resolve()), ("data", self._data_root().resolve())):
+        for base_tag, root in (("out", out_root), ("data", data_root)):
             try:
                 rel = p.relative_to(root)
                 return f"/api/media/{base_tag}/{urllib.parse.quote(rel.as_posix())}"
             except ValueError:
                 continue
+
+        # Rebase foreign-machine / container paths onto local output_dir or data_dir
+        norm = str(file_path).replace("\\", "/")
+        if "ocr_benchmark_outputs/" in norm:
+            suffix = norm.split("ocr_benchmark_outputs/", 1)[1].lstrip("/")
+            cand = (out_root / suffix).resolve()
+            try:
+                rel = cand.relative_to(out_root)
+                if cand.exists():
+                    return f"/api/media/out/{urllib.parse.quote(rel.as_posix())}"
+            except ValueError:
+                pass
+        if "diff_images/" in norm:
+            run_dir = self._resolve_run_dir(None)
+            if run_dir is not None:
+                suffix = norm.split("diff_images/", 1)[1].lstrip("/")
+                cand = (run_dir / "diff_images" / suffix).resolve()
+                try:
+                    rel = cand.relative_to(out_root)
+                    if cand.exists():
+                        return f"/api/media/out/{urllib.parse.quote(rel.as_posix())}"
+                except ValueError:
+                    pass
+        if "ocr_benchmark_data/" in norm:
+            suffix = norm.split("ocr_benchmark_data/", 1)[1].lstrip("/")
+            cand = (data_root / suffix).resolve()
+            try:
+                rel = cand.relative_to(data_root)
+                if cand.exists():
+                    return f"/api/media/data/{urllib.parse.quote(rel.as_posix())}"
+            except ValueError:
+                pass
         return ""
 
     def resolve_media_path(self, media_subpath: str) -> Path | None:
@@ -398,6 +451,7 @@ class BenchmarkUIController:
                         hf_token=self.hf_token,
                         pause_event=self._pause_event,
                         on_progress=self._on_progress,
+                        isolate_local_models=(backend_override != "mock"),
                     )
                 )
             except Exception as exc:

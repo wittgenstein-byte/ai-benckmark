@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
+from dataclasses import asdict
 from ocr_benchmark.config import OCRModelSpec
+from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
 
 
 def _safe_name(name: str) -> str:
@@ -224,12 +226,30 @@ def _read_linux_available_memory_gb() -> float | None:
 def _clamp_vllm_args_to_available_memory(
     args: list[str],
     avail_ratio: float | None = None,
+    hw_info: HardwareInfo | None = None,
 ) -> list[str]:
-    """Clamp `--gpu-memory-utilization` below currently free unified memory on shared nodes."""
-    ratio = avail_ratio if avail_ratio is not None else _read_linux_available_memory_ratio()
-    if ratio is None:
-        return list(args)
-    safe_cap = round(max(0.15, min(0.88, ratio * 0.90)), 2)
+    """Clamp `--gpu-memory-utilization` to free GPU VRAM (discrete) or MemAvailable (unified)."""
+    cap_mult = 0.90
+    cap_max = 0.88
+    label = ""
+    if avail_ratio is not None:
+        ratio = avail_ratio
+        label = f"host MemAvailable={ratio * 100:.1f}%"
+    else:
+        hw = hw_info or detect_hardware_info()
+        if hw.memory_mode == "discrete" and hw.gpu_mem_total_gb > 0:
+            ratio = hw.gpu_mem_avail_ratio
+            cap_mult = 0.92
+            cap_max = 0.92
+            label = f"discrete GPU {hw.gpu_name or 'GPU'} free VRAM={hw.gpu_mem_free_gb:.1f}/{hw.gpu_mem_total_gb:.1f}GB"
+        else:
+            ratio_linux = _read_linux_available_memory_ratio()
+            if ratio_linux is None:
+                return list(args)
+            ratio = ratio_linux
+            label = f"host MemAvailable={ratio * 100:.1f}%"
+
+    safe_cap = round(max(0.15, min(cap_max, ratio * cap_mult)), 2)
     out = list(args)
     for idx, tok in enumerate(out):
         if tok == "--gpu-memory-utilization" and idx + 1 < len(out):
@@ -240,7 +260,7 @@ def _clamp_vllm_args_to_available_memory(
             if requested > safe_cap:
                 print(
                     f"[vLLM] Clamping --gpu-memory-utilization from {requested:.2f} -> {safe_cap:.2f} "
-                    f"(host MemAvailable={ratio * 100:.1f}%)"
+                    f"({label})"
                 )
                 out[idx + 1] = f"{safe_cap:.2f}"
     return out

@@ -5,11 +5,12 @@ from __future__ import annotations
 import difflib
 import math
 import random
+import re
 from collections import Counter
 from dataclasses import dataclass, fields
 from typing import Any
 
-from rapidfuzz.distance import Levenshtein
+from ocr_benchmark._editdist import levenshtein_distance, levenshtein_opcodes
 
 from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.table_parser import (
@@ -61,28 +62,28 @@ def _opcodes_to_counts(opcodes: list[Opcode]) -> tuple[int, int, int, int]:
 
 def char_edit_distance_and_opcodes(gt: str, pred: str) -> tuple[int, int, int, int, list[Opcode]]:
     """Compute exact character edit distance, error breakdown, and alignment opcodes."""
-    opcodes: list[Opcode] = [
-        (op.tag, op.src_start, op.src_end, op.dest_start, op.dest_end)
-        for op in Levenshtein.opcodes(gt, pred)
-    ]
+    opcodes: list[Opcode] = levenshtein_opcodes(gt, pred)
     edits, deletions, insertions, substitutions = _opcodes_to_counts(opcodes)
     return edits, deletions, insertions, substitutions, opcodes
 
 
 def tokenize_thai_words(text: str) -> list[str]:
-    """Tokenize Thai and mixed-script text using PyThaiNLP's newmm engine."""
+    """Tokenize Thai and mixed-script text using PyThaiNLP's newmm engine with stdlib fallback."""
     if not text.strip():
         return []
 
-    from pythainlp.tokenize import word_tokenize
+    try:
+        from pythainlp.tokenize import word_tokenize  # type: ignore
 
-    tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
-    return [tok for tok in tokens if tok.strip()]
+        tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
+        return [tok for tok in tokens if tok.strip()]
+    except ImportError:
+        return re.findall(r"[0-9]+(?:[.,][0-9]+)*|[A-Za-z]+|[\u0e00-\u0e7f]+|[^\s]", text)
 
 
 def token_edit_distance(gt_tokens: list[str], pred_tokens: list[str]) -> int:
     """Compute word-level Levenshtein distance between token sequences."""
-    return Levenshtein.distance(gt_tokens, pred_tokens)
+    return levenshtein_distance(gt_tokens, pred_tokens)
 
 
 def multiset_f1_scores(gt_items: list[str], pred_items: list[str]) -> tuple[float, float, float]:
@@ -360,7 +361,7 @@ def evaluate_page(
 
     gt_raw_clean = normalize_thai_ocr_text(gt_raw, strip_markup=False)
     pred_raw_clean = normalize_thai_ocr_text(pred_raw, strip_markup=False) if success else ""
-    raw_edits = Levenshtein.distance(gt_raw_clean, pred_raw_clean)
+    raw_edits = levenshtein_distance(gt_raw_clean, pred_raw_clean)
 
     gt_len = len(gt_norm)
     pred_len = len(pred_norm)

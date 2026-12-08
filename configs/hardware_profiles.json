@@ -1,0 +1,85 @@
+{
+  "profiles": {
+    "dgx-spark": {
+      "description": "NVIDIA DGX Spark GB10 128GB Unified Memory (arm64)",
+      "engine_defaults": {},
+      "model_overrides": {}
+    },
+    "a2000-12gb": {
+      "description": "NVIDIA RTX A2000 12GB Discrete VRAM workstation/worker",
+      "engine_defaults": {
+        "openthai_md": {
+          "vllm_serve_args": [
+            "--gpu-memory-utilization",
+            "0.80",
+            "--max-num-seqs",
+            "4",
+            "--max-model-len",
+            "8192",
+            "--enforce-eager"
+          ],
+          "max_tokens": 4096,
+          "concurrency": 4
+        }
+      },
+      "model_overrides": {
+        "typhoon-ocr-2": {
+          "vllm_serve_args": [
+            "--gpu-memory-utilization",
+            "0.85",
+            "--max-num-seqs",
+            "2",
+            "--max-model-len",
+            "8192",
+            "--enforce-eager"
+          ],
+          "max_tokens": 4096,
+          "concurrency": 2
+        }
+      }
+    },
+    "vram-24gb": {
+      "description": "Discrete GPU ~24GB VRAM (RTX 3090/4090/L4/A10G)",
+      "engine_defaults": {
+        "openthai_md": {
+          "vllm_serve_args": [
+            "--gpu-memory-utilization",
+            "0.80",
+            "--max-num-seqs",
+            "8",
+            "--max-model-len",
+            "16384"
+          ]
+        }
+      },
+      "model_overrides": {
+        "typhoon-ocr-2": {
+          "vllm_serve_args": [
+            "--gpu-memory-utilization",
+            "0.80",
+            "--max-num-seqs",
+            "4",
+            "--max-model-len",
+            "16384"
+          ]
+        }
+      }
+    },
+    "vram-48gb+": {
+      "description": "Discrete GPU >= 48GB VRAM (A6000/L40S/A100/H100)",
+      "engine_defaults": {},
+      "model_overrides": {}
+    },
+    "cpu": {
+      "description": "CPU-only host (non-vLLM pipelines only)",
+      "engine_defaults": {
+        "docling_easyocr": {
+          "engine_options": {
+            "use_gpu": false
+          }
+        }
+      },
+      "model_overrides": {}
+    }
+  }
+}

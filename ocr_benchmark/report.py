@@ -5,14 +5,31 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
 from llm_benchmark.monitor import BottleneckDiagnosis, SystemSummary
+from ocr_benchmark._editdist import safe_package_version
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import ModelAggregateMetrics, compute_paired_bootstrap_ci
 from ocr_benchmark.visualizer import sanitize_slug
+
+
+def _extract_hw_label(item: dict[str, Any]) -> tuple[str, str]:
+    """Return `(gpu_name, display_label)` from hardware provenance or system summary."""
+    hw = item.get("hardware") or {}
+    sys_sum = item.get("system") or {}
+    gpu_name = str(hw.get("gpu_name") or sys_sum.get("gpu_name") or "").strip()
+    hostname = str(hw.get("hostname") or "").strip()
+    mem_mode = str(hw.get("memory_mode") or "").strip()
+    if gpu_name:
+        short_gpu = gpu_name.replace("NVIDIA ", "")
+        mode_tag = " (Unified)" if mem_mode == "unified" else ""
+        host_tag = f" @{hostname}" if hostname else ""
+        return gpu_name, f"{short_gpu}{mode_tag}{host_tag}"
+    if sys_sum.get("gpu_detected"):
+        return "GPU", f"GPU @{hostname}" if hostname else "GPU"
+    return "CPU", f"CPU @{hostname}" if hostname else "CPU"
 
 
 def save_leaderboard_and_report(
@@ -69,6 +86,13 @@ def save_leaderboard_and_report(
                 if ci_info.get("paired_vs_baseline"):
                     item["metrics"]["paired_vs_baseline"] = ci_info["paired_vs_baseline"]
 
+    distinct_gpus = sorted({
+        gpu
+        for gpu, _ in (_extract_hw_label(it) for it in sorted_results)
+        if gpu and gpu not in {"unknown", "CPU"}
+    })
+    mixed_hardware = len(distinct_gpus) > 1
+
     generated_at = datetime.now(timezone.utc)
     generated_at_utc = generated_at.isoformat()
     leaderboard_payload = {
@@ -76,8 +100,8 @@ def save_leaderboard_and_report(
         "generated_at_utc": generated_at_utc,
         "metadata": {
             "generated_at_utc": generated_at_utc,
-            "pythainlp_version": version("pythainlp"),
-            "rapidfuzz_version": version("rapidfuzz"),
+            "pythainlp_version": safe_package_version("pythainlp"),
+            "rapidfuzz_version": safe_package_version("rapidfuzz"),
         },
         "dataset_id": manifest.get("dataset_id", bench_config.dataset_id),
         "only_human_verified": bench_config.only_human_verified,
@@ -85,6 +109,8 @@ def save_leaderboard_and_report(
         "sample_size": manifest.get("sample_size", len(manifest.get("samples", []))),
         "latency_metric": "p95_only",
         "evaluation_tracks": ["text_recognition_flat_f1_cer", "table_structure_teds_validity"],
+        "mixed_hardware": mixed_hardware,
+        "distinct_gpus": distinct_gpus,
         "bootstrap_ci": bootstrap_ci,
         "models": sorted_results,
     }
@@ -99,11 +125,19 @@ def save_leaderboard_and_report(
         "- **แนวทางการประเมิน (Two-Track)**: ยุบตาราง LaTeX/HTML/Markdown (เชื่อมบรรทัดย่อยในเซลล์ + Adaptive Grid Order) ก่อนคำนวณ Diff และแยกประเมินโครงสร้างตารางด้วย TEDS และการตรวจกริด",
         "- **เกณฑ์ Latency**: แสดงเฉพาะค่า **`p95`** ต่อหน้าตามที่กำหนด",
         "",
+    ]
+    if mixed_hardware:
+        md_lines.extend([
+            f"> [!WARNING]",
+            f"> รายงานนี้รวมผลจากการทดสอบข้ามฮาร์ดแวร์ ({', '.join(distinct_gpus)}) — ค่าความแม่นยำ (**CER / Word F1 / TEDS**) เทียบกันได้โดยตรง ส่วนค่าความเร็ว (**Latency p95 / Pages/Min**) ขึ้นอยู่กับ GPU ของแต่ละเครื่องที่รัน",
+            "",
+        ])
+    md_lines.extend([
         "## แกนที่ 1: ความแม่นยำการอ่านตัวเขียนและความเร็ว (Text Recognition Accuracy vs Speed p95)",
         "",
-        "| อันดับ | โมเดล | CER (%) | Char Acc (%) | Word F1 (%) | Thai WER (%) | ตกหล่นจริง (True Del) | สลับตำแหน่ง (Reloc) | อ่านเพี้ยน (Sub) | Latency p95 (ms) | TTFT p95 (ms) | Pages/Min | Pages/Day | Peak RAM/VRAM | ลบไฟล์คืนดิสก์ |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+        "| อันดับ | โมเดล | GPU / Host | CER (%) | Char Acc (%) | Word F1 (%) | Thai WER (%) | ตกหล่นจริง (True Del) | สลับตำแหน่ง (Reloc) | อ่านเพี้ยน (Sub) | Latency p95 (ms) | TTFT p95 (ms) | Pages/Min | Pages/Day | Peak RAM/VRAM | ลบไฟล์คืนดิสก์ |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
 
     for rank, item in enumerate(sorted_results, 1):
         m = item["metrics"]
@@ -123,8 +157,9 @@ def save_leaderboard_and_report(
         true_del = int(m.get("total_true_deletions", m.get("total_deletions", 0)))
         reloc_ch = int(m.get("total_relocated_chars", 0))
 
+        _, hw_label = _extract_hw_label(item)
         md_lines.append(
-            f"| {rank} | `{item['model']['name']}` | **{m['micro_cer'] * 100:.2f}%** | "
+            f"| {rank} | `{item['model']['name']}` | {hw_label} | **{m['micro_cer'] * 100:.2f}%** | "
             f"**{m['char_accuracy_pct']:.2f}%** | **{word_f1_pct:.2f}%** | {m['micro_thai_wer'] * 100:.2f}% | "
             f"{true_del:,} | {reloc_ch:,} | {m['total_substitutions']:,} | "
             f"**{m['latency_p95_ms']:.1f}** | {ttft_str} | {m['pages_per_min']:.1f} | "
@@ -230,8 +265,10 @@ def save_leaderboard_and_report(
             if (p_pct is not None and r_pct is not None and s_pct is not None and rc_pct is not None)
             else (f"Parse `{p_pct:.1f}%`" if p_pct is not None else "-")
         )
+        _, hw_label = _extract_hw_label(item)
         md_lines.extend([
             f"### `{spec['name']}` ({spec['display_name']})",
+            f"- **ฮาร์ดแวร์ที่รัน**: `{hw_label}` (profile: `{spec.get('hardware_profile') or 'default'}`)",
             (
                 f"- **แกนที่ 1 (การอ่านข้อความ)**: CER `{m['micro_cer'] * 100:.2f}%` | Char Acc `{m['char_accuracy_pct']:.2f}%` | "
                 f"Word F1 `{float(m.get('micro_word_f1', 0.0)) * 100:.2f}%` | Thai WER `{m['micro_thai_wer'] * 100:.2f}%` | "
@@ -259,6 +296,7 @@ def build_model_result_payload(
     commit_entry: dict[str, Any],
     diff_images_dir: Path,
     worst_10_dir: Path,
+    hardware: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize one model's complete benchmark outcome into a JSON-ready dict."""
     return {
@@ -267,6 +305,7 @@ def build_model_result_payload(
         "system": asdict(sys_summary),
         "bottleneck": asdict(bottleneck),
         "commit": commit_entry,
+        "hardware": hardware or {},
         "diff_images_dir": str(diff_images_dir),
         "worst_10_dir": str(worst_10_dir),
     }

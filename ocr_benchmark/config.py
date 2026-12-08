@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,9 @@ class OCRModelSpec:
     extra_body: dict[str, Any] = field(default_factory=dict)
     engine_options: dict[str, Any] = field(default_factory=dict)
     purge_after_run: bool = True
+    base_model_name: str = ""
+    hardware_profile: str = ""
+    instance_tag: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "OCRModelSpec":
@@ -80,12 +83,18 @@ class OCRModelSpec:
             extra_body=dict(expanded.get("extra_body", {})),
             engine_options=dict(expanded.get("engine_options", {})),
             purge_after_run=bool(expanded.get("purge_after_run", True)),
+            base_model_name=str(expanded.get("base_model_name", "")),
+            hardware_profile=str(expanded.get("hardware_profile", "")),
+            instance_tag=str(expanded.get("instance_tag", "")),
         )
 
     def config_hash(self) -> str:
         """Return a short deterministic hash of the model configuration."""
         payload = asdict(self)
         payload.pop("api_key", None)
+        for opt_key in ("base_model_name", "hardware_profile", "instance_tag"):
+            if not payload.get(opt_key):
+                payload.pop(opt_key, None)
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:12]
 
@@ -177,3 +186,164 @@ def load_ocr_config(config_path: str | Path) -> tuple[OCRBenchmarkConfig, dict[s
         raise ValueError("Config 'models' must be a list or mapping.")
 
     return bench_cfg, models
+
+
+_BOOLEAN_VLLM_FLAGS = frozenset({
+    "--trust-remote-code",
+    "--enforce-eager",
+    "--disable-log-requests",
+    "--enable-prefix-caching",
+})
+
+
+def _parse_vllm_flag_tokens(tokens: list[str]) -> list[tuple[str, str | None]]:
+    """Parse CLI tokens into ordered `(flag, value | None)` pairs."""
+    parsed: list[tuple[str, str | None]] = []
+    i = 0
+    while i < len(tokens):
+        tok = str(tokens[i])
+        if tok.startswith("--"):
+            if tok in _BOOLEAN_VLLM_FLAGS or i + 1 >= len(tokens) or str(tokens[i + 1]).startswith("--"):
+                parsed.append((tok, None))
+                i += 1
+            else:
+                parsed.append((tok, str(tokens[i + 1])))
+                i += 2
+        else:
+            parsed.append((tok, None))
+            i += 1
+    return parsed
+
+
+def merge_vllm_serve_args(base_args: list[str], override_args: list[str]) -> list[str]:
+    """Overlay `override_args` onto `base_args` without creating duplicate flags."""
+    if not override_args:
+        return list(base_args)
+    entries = _parse_vllm_flag_tokens(base_args)
+    index_by_flag: dict[str, int] = {}
+    for idx, (flag, _) in enumerate(entries):
+        if flag.startswith("--"):
+            index_by_flag[flag] = idx
+
+    for flag, val in _parse_vllm_flag_tokens(override_args):
+        if flag.startswith("--") and flag in index_by_flag:
+            entries[index_by_flag[flag]] = (flag, val)
+        else:
+            if flag.startswith("--"):
+                index_by_flag[flag] = len(entries)
+            entries.append((flag, val))
+
+    out: list[str] = []
+    for flag, val in entries:
+        out.append(flag)
+        if val is not None:
+            out.append(val)
+    return out
+
+
+def _load_structured_config(path: Path) -> dict[str, Any]:
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    elif suffix in {".yaml", ".yml"}:
+        try:
+            import yaml  # type: ignore
+
+            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except ImportError as exc:
+            sibling_json = path.with_suffix(".json")
+            if sibling_json.exists():
+                payload = json.loads(sibling_json.read_text(encoding="utf-8"))
+            else:
+                raise RuntimeError(
+                    "PyYAML is required to load .yaml/.yml configs when no sibling .json exists."
+                ) from exc
+    else:
+        raise ValueError(f"Unsupported config format '{suffix}'.")
+    if not isinstance(payload, dict):
+        raise ValueError("Hardware profiles root must be a mapping.")
+    return payload
+
+
+def _apply_overlay_dict(spec: OCRModelSpec, overlay: dict[str, Any]) -> OCRModelSpec:
+    if not overlay:
+        return spec
+    updated = replace(spec)
+    if overlay.get("vllm_serve_args"):
+        updated.vllm_serve_args = merge_vllm_serve_args(
+            updated.vllm_serve_args,
+            [str(x) for x in overlay["vllm_serve_args"]],
+        )
+    if "max_tokens" in overlay:
+        updated.max_tokens = int(overlay["max_tokens"])
+    if "concurrency" in overlay:
+        updated.concurrency = max(1, int(overlay["concurrency"]))
+    if "request_timeout_s" in overlay:
+        updated.request_timeout_s = float(overlay["request_timeout_s"])
+    if "base_url" in overlay:
+        updated.base_url = str(_expand_env_vars_with_defaults(overlay["base_url"])).rstrip("/")
+    if isinstance(overlay.get("engine_options"), dict):
+        merged_opts = dict(updated.engine_options)
+        merged_opts.update(overlay["engine_options"])
+        updated.engine_options = merged_opts
+    return updated
+
+
+def apply_hardware_profile(
+    models: dict[str, OCRModelSpec],
+    profile_name: str,
+    profiles_path: str | Path = "configs/hardware_profiles.yaml",
+) -> dict[str, OCRModelSpec]:
+    """Apply a declarative hardware profile overlay onto loaded model specs."""
+    if not profile_name:
+        return models
+    path = Path(profiles_path)
+    if not path.exists():
+        sibling = path.with_suffix(".json")
+        if sibling.exists():
+            path = sibling
+        elif profile_name in {"dgx-spark", "cpu"}:
+            return {k: replace(v, hardware_profile=profile_name) for k, v in models.items()}
+        else:
+            raise FileNotFoundError(f"Hardware profiles file not found: {profiles_path}")
+
+    root = _load_structured_config(path)
+    profiles = root.get("profiles", root)
+    if profile_name not in profiles:
+        raise KeyError(f"Hardware profile '{profile_name}' not found. Available: {', '.join(profiles.keys())}")
+    prof = profiles[profile_name] or {}
+    eng_defaults = prof.get("engine_defaults", {}) or {}
+    model_overrides = prof.get("model_overrides", {}) or {}
+
+    out: dict[str, OCRModelSpec] = {}
+    for name, spec in models.items():
+        cur = replace(spec, hardware_profile=profile_name)
+        cur = _apply_overlay_dict(cur, eng_defaults.get(cur.engine_type) or {})
+        cur = _apply_overlay_dict(cur, model_overrides.get(cur.base_model_name or cur.name) or {})
+        out[name] = cur
+    return out
+
+
+def apply_instance_tag(models: dict[str, OCRModelSpec], instance_tag: str | None) -> dict[str, OCRModelSpec]:
+    """Namespace model names (`<model>@<tag>`) for cross-machine Leaderboard comparison."""
+    if not instance_tag:
+        return models
+    clean_tag = re.sub(r"[^A-Za-z0-9._-]", "-", instance_tag.strip()).strip("-")
+    if not clean_tag:
+        return models
+
+    out: dict[str, OCRModelSpec] = {}
+    for _, spec in models.items():
+        base = spec.base_model_name or spec.name
+        tagged_name = f"{base}@{clean_tag}"
+        cur = replace(
+            spec,
+            name=tagged_name,
+            base_model_name=base,
+            instance_tag=clean_tag,
+            display_name=f"{spec.display_name} [@{clean_tag}]" if f"[@{clean_tag}]" not in spec.display_name else spec.display_name,
+        )
+        if "--served-model-name" in cur.vllm_serve_args:
+            cur.vllm_serve_args = merge_vllm_serve_args(cur.vllm_serve_args, ["--served-model-name", tagged_name])
+        out[tagged_name] = cur
+    return out

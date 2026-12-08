@@ -232,6 +232,7 @@
   </section>
 
   <section id="tab-leaderboard" class="tab-pane">
+    <div id="mixedHwBanner" style="display:none;background:#422006;border:1px solid #f59e0b;color:#fde68a;padding:10px 14px;border-radius:8px;margin-bottom:12px;font-size:0.86rem;"></div>
     <div class="card" style="margin-bottom:16px;">
       <h3>Accuracy vs Latency p95 Scatter</h3>
       <svg id="scatterSvg" width="100%" height="260" viewBox="0 0 900 260" style="background:#0f172a;border-radius:8px;"></svg>
@@ -241,6 +242,7 @@
         <tr>
           <th>#</th>
           <th>โมเดล</th>
+          <th>GPU / เครื่อง</th>
           <th class="num">CER (%)</th>
           <th class="num">Char Acc (%)</th>
           <th class="num">Word F1 (%)</th>
@@ -384,15 +386,19 @@ async function refreshStatus() {
 
   const grid = document.getElementById('liveGrid');
   const diffSel = document.getElementById('diffModelSelect');
-  const hadOpts = diffSel.options.length > 0;
+  const existingVals = new Set([...diffSel.options].map(o => o.value));
+  const candidates = (st.run_models && st.run_models.length) ? st.run_models : (st.models || []).map(x => x.name);
+  for (const name of candidates) {
+    if (!existingVals.has(name)) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      diffSel.appendChild(opt);
+      existingVals.add(name);
+    }
+  }
   grid.innerHTML = '';
   for (const m of (st.models || [])) {
-    if (!hadOpts) {
-      const opt = document.createElement('option');
-      opt.value = m.name;
-      opt.textContent = m.name;
-      diffSel.appendChild(opt);
-    }
     const pct = m.total_pages ? Math.min(100, Math.round((m.completed_pages / m.total_pages) * 100)) : 0;
     const met = m.metrics ? `Acc: ${m.metrics.char_accuracy_pct.toFixed(1)}% | p95: ${m.metrics.latency_p95_ms.toFixed(0)} ms | Freed: ${m.metrics.purged_freed_gb.toFixed(2)} GB` : (m.hf_repo_id || m.container_group);
     const card = document.createElement('div');
@@ -413,7 +419,7 @@ async function refreshStatus() {
     `;
     grid.appendChild(card);
   }
-  if (!hadOpts && diffSel.options.length > 0 && document.getElementById('tab-diff').classList.contains('active')) {
+  if (diffSel.options.length > 0 && document.getElementById('tab-diff').classList.contains('active') && !document.getElementById('pageList').children.length) {
     loadPages();
   }
 }
@@ -421,11 +427,35 @@ async function refreshStatus() {
 async function loadLeaderboard() {
   const q = currentRunId ? `?run_id=${encodeURIComponent(currentRunId)}` : '';
   const data = await fetchJson('/api/leaderboard' + q);
+  const banner = document.getElementById('mixedHwBanner');
+  if (data.mixed_hardware) {
+    const gpus = (data.distinct_gpus || []).join(', ');
+    banner.style.display = 'block';
+    banner.textContent = `หมายเหตุ: ผลลัพธ์ชุดนี้รวมจากหลาย GPU (${gpus}) — ค่าความแม่นยำ (CER/Word F1/TEDS) เทียบกันได้โดยตรง ส่วน Latency p95 ขึ้นกับเครื่องที่รัน`;
+  } else {
+    banner.style.display = 'none';
+  }
   const tbody = document.getElementById('leaderboardBody');
   tbody.innerHTML = '';
   const models = data.models || [];
+  const diffSel = document.getElementById('diffModelSelect');
+  const existingVals = new Set([...diffSel.options].map(o => o.value));
+  for (const item of models) {
+    const mn = item.model && item.model.name;
+    if (mn && !existingVals.has(mn)) {
+      const opt = document.createElement('option');
+      opt.value = mn;
+      opt.textContent = mn;
+      diffSel.appendChild(opt);
+      existingVals.add(mn);
+    }
+  }
   models.forEach((item, idx) => {
     const m = item.metrics;
+    const hw = item.hardware || {};
+    const sys = item.system || {};
+    const gpuBase = (hw.gpu_name || sys.gpu_name || 'CPU').replace(/^NVIDIA\s+/, '');
+    const hwLabel = hw.hostname ? `${gpuBase} @${hw.hostname}` : gpuBase;
     const wordF1 = ((m.micro_word_f1 ?? 0) * 100).toFixed(2);
     const trueDel = m.total_true_deletions ?? m.total_deletions;
     const relocCh = m.total_relocated_chars ?? 0;
@@ -437,7 +467,8 @@ async function loadLeaderboard() {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${idx + 1}</td>
-      <td><strong>${item.model.name}</strong></td>
+      <td><strong>${escapeHtml(item.model.name)}</strong></td>
+      <td><small style="color:var(--muted)">${escapeHtml(hwLabel)}</small></td>
       <td class="num">${(m.micro_cer * 100).toFixed(2)}%</td>
       <td class="num"><strong>${m.char_accuracy_pct.toFixed(2)}%</strong></td>
       <td class="num"><strong>${wordF1}%</strong></td>

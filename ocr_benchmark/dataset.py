@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from dataclasses import asdict, dataclass, field, fields
@@ -362,6 +363,31 @@ def generate_synthetic_thai_samples(
     return samples, manifest
 
 
+def resolve_dataset_image_path(raw_path: str, cache_dir: Path) -> Path:
+    """Resolve dataset image path across containers, hosts, and OSes via `<cache_dir>/images`."""
+    if not raw_path:
+        return Path(raw_path)
+    direct = Path(raw_path)
+    if direct.exists():
+        return direct
+    fname = Path(raw_path.replace("\\", "/")).name
+    if fname:
+        local_img = cache_dir / "images" / fname
+        if local_img.exists():
+            return local_img
+    return direct
+
+
+def compute_manifest_fingerprint(manifest: dict[str, Any]) -> str:
+    """Return a deterministic SHA-256 fingerprint of the sampled document list."""
+    samples = [
+        {"doc_id": str(s.get("doc_id", "")), "config_name": str(s.get("config_name", ""))}
+        for s in manifest.get("samples", [])
+    ]
+    encoded = json.dumps(samples, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def prepare_benchmark_dataset(
     config: OCRBenchmarkConfig,
     hf_token: str | None = None,
@@ -383,6 +409,8 @@ def prepare_benchmark_dataset(
         if matches or limit is not None:
             raw_samples = manifest.get("samples", [])[:effective_size]
             loaded = [OCRSample.from_dict(item) for item in raw_samples]
+            for sample in loaded:
+                sample.image_path = str(resolve_dataset_image_path(sample.image_path, cache_dir))
             if loaded and all(Path(s.image_path).exists() for s in loaded):
                 loaded = _apply_gt_overrides_to_samples(loaded, config.data_dir)
                 return loaded, manifest

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -25,6 +27,7 @@ from ocr_benchmark.dataset import (
     save_gt_override,
 )
 from ocr_benchmark.engines import _extract_typhoon_text_and_boxes, create_ocr_engine
+from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
 from ocr_benchmark.lifecycle import DockerModelOrchestrator, pull_model_weights, purge_model_weights
 from ocr_benchmark.metrics import PageEvalMetrics, aggregate_model_metrics, evaluate_page
 from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
@@ -48,6 +51,8 @@ async def run_single_model(
     hf_token: str | None = None,
     pause_event: threading.Event | None = None,
     on_progress: ProgressCallback | None = None,
+    hw_info: HardwareInfo | None = None,
+    ignore_mem_guard: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Execute one model's full lifecycle; returns (result_payload, paused_early)."""
 
@@ -55,11 +60,26 @@ async def run_single_model(
         if on_progress is not None:
             on_progress({"model_name": spec.name, "stage": stage, "run_id": run_id, **extra})
 
+    hw = hw_info or detect_hardware_info()
     cp_mgr = CheckpointManager(run_dir, spec)
     existing_by_doc = cp_mgr.load_completed_records()
     if not existing_by_doc and cp_mgr.predictions_path.exists():
         cp_mgr.predictions_path.unlink()
     total_pages = len(samples)
+
+    if backend_override != "mock" and not ignore_mem_guard:
+        min_bf16 = spec.engine_options.get("min_free_mem_gb_for_bf16")
+        if min_bf16 is not None and hw.gpu_detected and hw.gpu_mem_total_gb > 0:
+            try:
+                threshold_gb = float(min_bf16)
+            except (TypeError, ValueError):
+                threshold_gb = 0.0
+            if threshold_gb > 0 and hw.gpu_mem_free_gb < threshold_gb:
+                raise RuntimeError(
+                    f"Insufficient free memory for '{spec.name}': {hw.gpu_mem_free_gb:.1f}GB < {threshold_gb:.1f}GB "
+                    f"required ({hw.memory_mode} mode on {hw.gpu_name or 'GPU'}). "
+                    "Free memory before running or pass --ignore-mem-guard."
+                )
 
     # 1. Pull weights into ephemeral cache
     _emit("pulling", completed_pages=len(existing_by_doc), total_pages=total_pages)
@@ -265,7 +285,11 @@ async def run_single_model(
             status="completed",
         )
         cp_mgr.telemetry_path.write_text(
-            json.dumps({"system": asdict(sys_summary), "bottleneck": asdict(bottleneck)}, ensure_ascii=False, indent=2),
+            json.dumps(
+                {"hardware": asdict(hw), "system": asdict(sys_summary), "bottleneck": asdict(bottleneck)},
+                ensure_ascii=False,
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
@@ -313,6 +337,7 @@ async def run_single_model(
         commit_entry=commit_entry,
         diff_images_dir=all_pages_dir,
         worst_10_dir=worst_dir,
+        hardware=asdict(hw),
     )
     _emit(
         "purged" if purged_ok else "completed",
@@ -322,6 +347,71 @@ async def run_single_model(
         commit=commit_entry,
     )
     return payload, paused_early
+
+
+def _run_single_model_in_subprocess(
+    spec: OCRModelSpec,
+    samples: list[OCRSample],
+    bench_config: OCRBenchmarkConfig,
+    run_id: str,
+    backend_override: str | None,
+    use_docker: bool,
+    hf_token: str | None,
+    ignore_mem_guard: bool,
+    on_progress: ProgressCallback | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Execute one local-pipeline model in an isolated child process so 100% RAM/VRAM is freed on exit."""
+    entry_script = Path(__file__).resolve().parent.parent / "run_ocr_benchmark.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        job_path = Path(tmp) / "worker_job.json"
+        job_payload = {
+            "bench_config": asdict(bench_config),
+            "spec": asdict(spec),
+            "run_id": run_id,
+            "limit": len(samples),
+            "backend_override": backend_override,
+            "use_docker": use_docker,
+            "ignore_mem_guard": ignore_mem_guard,
+        }
+        job_path.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
+        child_env = dict(os.environ)
+        if hf_token:
+            child_env["HF_TOKEN"] = hf_token
+
+        proc = subprocess.Popen(
+            [sys.executable, str(entry_script), "--_worker-single-model", str(job_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=child_env,
+        )
+        result_tuple: tuple[dict[str, Any] | None, bool] = (None, False)
+        tail_lines: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            if line.startswith("__OCR_PROGRESS__:"):
+                if on_progress is not None:
+                    try:
+                        on_progress(json.loads(line[len("__OCR_PROGRESS__:") :]))
+                    except Exception:
+                        pass
+            elif line.startswith("__OCR_RESULT__:"):
+                parsed = json.loads(line[len("__OCR_RESULT__:") :])
+                result_tuple = (parsed.get("payload"), bool(parsed.get("paused", False)))
+            else:
+                print(line)
+                tail_lines.append(line)
+                if len(tail_lines) > 30:
+                    tail_lines.pop(0)
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(
+                f"Isolated worker for '{spec.name}' exited with code {rc}: " + " | ".join(tail_lines[-5:])
+            )
+        return result_tuple
 
 
 async def run_ocr_suite(
@@ -334,6 +424,8 @@ async def run_ocr_suite(
     hf_token: str | None = None,
     pause_event: threading.Event | None = None,
     on_progress: ProgressCallback | None = None,
+    isolate_local_models: bool = False,
+    ignore_mem_guard: bool = False,
 ) -> dict[str, Any]:
     """Run selected OCR/VLM models sequentially with ephemeral pull/run/commit/purge."""
     active_run_id = run_id or generate_run_id()
@@ -384,18 +476,33 @@ async def run_ocr_suite(
             continue
 
         try:
-            result_payload, paused = await run_single_model(
-                spec=spec,
-                samples=samples,
-                bench_config=bench_config,
-                run_dir=run_dir,
-                run_id=active_run_id,
-                backend_override=backend_override,
-                use_docker=use_docker,
-                hf_token=token,
-                pause_event=pause_event,
-                on_progress=on_progress,
-            )
+            if isolate_local_models and backend_override != "mock" and spec.container_group != "vllm-spark":
+                result_payload, paused = await asyncio.to_thread(
+                    _run_single_model_in_subprocess,
+                    spec,
+                    samples,
+                    bench_config,
+                    active_run_id,
+                    backend_override,
+                    use_docker,
+                    token,
+                    ignore_mem_guard,
+                    on_progress,
+                )
+            else:
+                result_payload, paused = await run_single_model(
+                    spec=spec,
+                    samples=samples,
+                    bench_config=bench_config,
+                    run_dir=run_dir,
+                    run_id=active_run_id,
+                    backend_override=backend_override,
+                    use_docker=use_docker,
+                    hf_token=token,
+                    pause_event=pause_event,
+                    on_progress=on_progress,
+                    ignore_mem_guard=ignore_mem_guard,
+                )
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             print(f"[ERROR] Model '{spec.name}' failed: {err_msg}", file=sys.stderr)

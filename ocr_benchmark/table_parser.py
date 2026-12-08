@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 
-from rapidfuzz.distance import Levenshtein
+from ocr_benchmark._editdist import levenshtein_distance
 
 from ocr_benchmark.normalize import (
     _UNWRAP_1ARG_START_RE,
@@ -1237,7 +1237,7 @@ def flatten_tables_in_text(raw_text: str, mode: str = "row_major", join_mode: st
 
 
 def _fast_edit_distance(a: str, b: str) -> int:
-    return Levenshtein.distance(a, b)
+    return levenshtein_distance(a, b)
 
 
 def flatten_document_for_eval(pred_raw: str, gt_norm: str | None = None) -> tuple[str, str]:

@@ -9,10 +9,18 @@ import os
 import sys
 from pathlib import Path
 
-from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, load_ocr_config
+from ocr_benchmark.config import (
+    OCRBenchmarkConfig,
+    OCRModelSpec,
+    apply_hardware_profile,
+    apply_instance_tag,
+    load_ocr_config,
+)
 from ocr_benchmark.dataset import prepare_benchmark_dataset
+from ocr_benchmark.hardware import detect_hardware_info, resolve_hardware_profile_name
+from ocr_benchmark.merge import export_run_bundle, merge_runs
 from ocr_benchmark.preflight import run_preflight_checks
-from ocr_benchmark.runner import re_evaluate_run, run_ocr_suite
+from ocr_benchmark.runner import generate_run_id, re_evaluate_run, run_ocr_suite, run_single_model
 from ocr_benchmark.ui.server import BenchmarkUIController, serve_ui
 
 
@@ -118,6 +126,57 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Launch the Web UI dashboard on --host:--port (default 127.0.0.1:8080).",
     )
+    parser.add_argument(
+        "--hardware-profile",
+        type=str,
+        default="auto",
+        help="Hardware overlay profile: auto (default), none, dgx-spark, a2000-12gb, vram-24gb, vram-48gb+, cpu.",
+    )
+    parser.add_argument(
+        "--hardware-profiles-file",
+        type=str,
+        default="configs/hardware_profiles.yaml",
+        help="Path to hardware profile overlays YAML/JSON (default: configs/hardware_profiles.yaml).",
+    )
+    parser.add_argument(
+        "--instance-tag",
+        type=str,
+        default=None,
+        help="Optional tag appended as `<model>@<tag>` for comparing the same model across GPUs.",
+    )
+    parser.add_argument(
+        "--ignore-mem-guard",
+        action="store_true",
+        help="Bypass the pre-pull min_free_mem_gb_for_bf16 memory guard.",
+    )
+    parser.add_argument(
+        "--isolate-local-models",
+        action="store_true",
+        help="Run non-vLLM local OCR pipelines in short-lived subprocesses so memory is released after each model.",
+    )
+    parser.add_argument(
+        "--export-run",
+        type=str,
+        default=None,
+        help="Export a completed or newly executed run into a portable .tar.gz bundle.",
+    )
+    parser.add_argument(
+        "--merge-runs",
+        nargs="+",
+        default=None,
+        help="Merge two or more run directories or .tar.gz bundles into --run-id (or a new merged run_id).",
+    )
+    parser.add_argument(
+        "--allow-partial-manifest",
+        action="store_true",
+        help="Allow merging runs whose sampled document manifests differ.",
+    )
+    parser.add_argument(
+        "--_worker-single-model",
+        type=str,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Web UI bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8080, help="Web UI port (default: 8080).")
     return parser.parse_args(argv)
@@ -157,13 +216,85 @@ def main(argv: list[str] | None = None) -> int:
     backend_override = "mock" if args.backend == "mock" else None
     hf_token = os.environ.get("HF_TOKEN") or None
 
+    if args._worker_single_model:
+        job = json.loads(Path(args._worker_single_model).read_text(encoding="utf-8"))
+        w_cfg = OCRBenchmarkConfig.from_dict(job["bench_config"])
+        w_spec = OCRModelSpec.from_dict(job["spec"])
+        w_run_id = str(job["run_id"])
+        w_run_dir = Path(w_cfg.output_dir) / w_run_id
+        w_samples, _ = prepare_benchmark_dataset(
+            config=w_cfg,
+            hf_token=hf_token,
+            synthetic_fallback=(job.get("backend_override") == "mock"),
+            limit=job.get("limit"),
+        )
+
+        def _emit_line(ev: dict[str, Any]) -> None:
+            print("__OCR_PROGRESS__:" + json.dumps(ev, ensure_ascii=False), flush=True)
+
+        res_payload, w_paused = asyncio.run(
+            run_single_model(
+                spec=w_spec,
+                samples=w_samples,
+                bench_config=w_cfg,
+                run_dir=w_run_dir,
+                run_id=w_run_id,
+                backend_override=job.get("backend_override"),
+                use_docker=bool(job.get("use_docker", True)),
+                hf_token=hf_token,
+                on_progress=_emit_line,
+                ignore_mem_guard=bool(job.get("ignore_mem_guard", False)),
+            )
+        )
+        print("__OCR_RESULT__:" + json.dumps({"payload": res_payload, "paused": w_paused}, ensure_ascii=False), flush=True)
+        return 0
+
+    if args.merge_runs:
+        target_run_id = args.run_id or f"merged_{generate_run_id()}"
+        target_dir = Path(bench_cfg.output_dir) / Path(target_run_id).name
+        merged_summary = merge_runs(
+            sources=[Path(s) for s in args.merge_runs],
+            target_run_dir=target_dir,
+            bench_config=bench_cfg,
+            allow_partial_manifest=args.allow_partial_manifest,
+        )
+        print(
+            f"[Merge] Run '{merged_summary['run_id']}': {len(merged_summary['models_merged'])} models -> "
+            f"{merged_summary['written'].get('report_md')}"
+        )
+        if merged_summary.get("mixed_hardware"):
+            print(f"[Merge] Mixed hardware detected: {', '.join(merged_summary.get('distinct_gpus', []))}")
+        return 0
+
+    if args.export_run and args.run_id and not (args.models or args.all_models or args.serve_ui or args.preflight or args.re_evaluate):
+        exp_dir = Path(bench_cfg.output_dir) / Path(args.run_id).name
+        exp_info = export_run_bundle(exp_dir, Path(args.export_run))
+        print(
+            f"[Export] Packaged {len(exp_info['models_exported'])} models ({exp_info['size_mb']} MB) -> {exp_info['export_path']}"
+        )
+        return 0
+
+    hw_info = detect_hardware_info()
+    resolved_profile = resolve_hardware_profile_name(args.hardware_profile, hw_info)
+    if resolved_profile:
+        models = apply_hardware_profile(models, resolved_profile, args.hardware_profiles_file)
+        print(
+            f"[Hardware] Host={hw_info.hostname} ({hw_info.arch}) | GPU={hw_info.gpu_name or 'CPU'} "
+            f"({hw_info.memory_mode}, {hw_info.gpu_mem_free_gb:.1f}/{hw_info.gpu_mem_total_gb:.1f} GB free) "
+            f"| Profile={resolved_profile}"
+        )
+
     if args.preflight:
         preflight_models = _select_models(args, models) if (args.models or args.all_models) else list(models.values())
+        if args.instance_tag:
+            tagged = apply_instance_tag({m.name: m for m in preflight_models}, args.instance_tag)
+            preflight_models = list(tagged.values())
         report = run_preflight_checks(
             bench_config=bench_cfg,
             models=preflight_models,
             use_docker=not args.no_docker,
             hf_token=hf_token,
+            hw_info=hw_info,
         )
         sys_info = report["system"]
         print(
@@ -218,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.serve_ui:
+        if args.instance_tag:
+            models = apply_instance_tag(models, args.instance_tag)
         controller = BenchmarkUIController(
             bench_config=bench_cfg,
             models=models,
@@ -241,6 +374,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     selected = _select_models(args, models)
+    if args.instance_tag:
+        tagged = apply_instance_tag({m.name: m for m in selected}, args.instance_tag)
+        selected = list(tagged.values())
     summary = asyncio.run(
         run_ocr_suite(
             bench_config=bench_cfg,
@@ -250,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
             use_docker=not args.no_docker,
             limit=effective_limit,
             hf_token=hf_token,
+            isolate_local_models=args.isolate_local_models,
+            ignore_mem_guard=args.ignore_mem_guard,
         )
     )
 
@@ -264,6 +402,15 @@ def main(argv: list[str] | None = None) -> int:
             f"Pages/day: {m['pages_per_day']:9,.0f} | Purged: {m['weights_purged']}"
         )
     print(f"Report: {summary['written'].get('report_md')}")
+    if args.export_run:
+        exp_info = export_run_bundle(
+            Path(summary["run_dir"]),
+            Path(args.export_run),
+            model_names=[m.name for m in selected],
+        )
+        print(
+            f"[Export] Packaged {len(exp_info['models_exported'])} models ({exp_info['size_mb']} MB) -> {exp_info['export_path']}"
+        )
     return 0
 
 
