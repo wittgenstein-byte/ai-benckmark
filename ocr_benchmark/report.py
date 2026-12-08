@@ -124,6 +124,7 @@ def save_leaderboard_and_report(
         f"- **เวลาสร้างรายงาน**: `{generated_at.strftime('%Y-%m-%d %H:%M:%S UTC')}`",
         "- **แนวทางการประเมิน (Two-Track)**: ยุบตาราง LaTeX/HTML/Markdown (เชื่อมบรรทัดย่อยในเซลล์ + Adaptive Grid Order) ก่อนคำนวณ Diff และแยกประเมินโครงสร้างตารางด้วย TEDS และการตรวจกริด",
         "- **เกณฑ์ Latency**: แสดงเฉพาะค่า **`p95`** ต่อหน้าตามที่กำหนด",
+        "- **กติกา Speed Benchmark**: **Single-Page Latency** ตั้ง `concurrency=1` ทุกโมเดลแล้ววัด `p95` ต่อหน้า; **System Throughput (`Pages/sec`)** ทดสอบเป็นช่วงแยกต่างหากเพื่อรีดประสิทธิภาพสูงสุดตามทรัพยากรที่โมเดลรับไหว",
         "",
     ]
     if mixed_hardware:
@@ -135,8 +136,8 @@ def save_leaderboard_and_report(
     md_lines.extend([
         "## แกนที่ 1: ความแม่นยำการอ่านตัวเขียนและความเร็ว (Text Recognition Accuracy vs Speed p95)",
         "",
-        "| อันดับ | โมเดล | GPU / Host | CER (%) | Char Acc (%) | Word F1 (%) | Thai WER (%) | ตกหล่นจริง (True Del) | สลับตำแหน่ง (Reloc) | อ่านเพี้ยน (Sub) | Latency p95 (ms) | TTFT p95 (ms) | Pages/Min | Pages/Day | Peak RAM/VRAM | ลบไฟล์คืนดิสก์ |",
-        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| อันดับ | โมเดล | GPU / Host | Speed Mode | CER (%) | Char Acc (%) | Word F1 (%) | Thai WER (%) | ตกหล่นจริง (True Del) | สลับตำแหน่ง (Reloc) | อ่านเพี้ยน (Sub) | Latency p95 (ms) | TTFT p95 (ms) | Pages/sec | Pages/Min | Pages/Day | Peak RAM/VRAM | ลบไฟล์คืนดิสก์ |",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
 
     for rank, item in enumerate(sorted_results, 1):
@@ -158,12 +159,29 @@ def save_leaderboard_and_report(
         reloc_ch = int(m.get("total_relocated_chars", 0))
 
         _, hw_label = _extract_hw_label(item)
+        s_mode = str(m.get("speed_mode") or "configured")
+        eff_c = int(m.get("effective_concurrency") or item.get("model", {}).get("concurrency") or 1)
+        tp_pps = m.get("throughput_pages_per_sec")
+        tp_ppm = m.get("throughput_pages_per_min")
+        tp_ppd = m.get("throughput_pages_per_day")
+        tp_c = m.get("throughput_concurrency")
+        if tp_pps is not None and tp_c is not None:
+            mode_str = f"c={eff_c} + c={tp_c} (max)" if s_mode == "both" else f"c={tp_c} (max throughput)"
+            pps_str = f"**{float(tp_pps):.2f}**"
+            ppm_val = float(tp_ppm if tp_ppm is not None else float(tp_pps) * 60.0)
+            ppd_val = float(tp_ppd if tp_ppd is not None else float(tp_pps) * 86400.0)
+        else:
+            mode_str = f"c={eff_c} ({s_mode})"
+            pps_str = f"{float(m.get('pages_per_sec', 0.0)):.2f}"
+            ppm_val = float(m["pages_per_min"])
+            ppd_val = float(m["pages_per_day"])
+
         md_lines.append(
-            f"| {rank} | `{item['model']['name']}` | {hw_label} | **{m['micro_cer'] * 100:.2f}%** | "
+            f"| {rank} | `{item['model']['name']}` | {hw_label} | {mode_str} | **{m['micro_cer'] * 100:.2f}%** | "
             f"**{m['char_accuracy_pct']:.2f}%** | **{word_f1_pct:.2f}%** | {m['micro_thai_wer'] * 100:.2f}% | "
             f"{true_del:,} | {reloc_ch:,} | {m['total_substitutions']:,} | "
-            f"**{m['latency_p95_ms']:.1f}** | {ttft_str} | {m['pages_per_min']:.1f} | "
-            f"{m['pages_per_day']:,.0f} | {mem_str} | {purge_str} |"
+            f"**{m['latency_p95_ms']:.1f}** | {ttft_str} | {pps_str} | {ppm_val:.1f} | "
+            f"{ppd_val:,.0f} | {mem_str} | {purge_str} |"
         )
 
     md_lines.extend([
@@ -266,9 +284,20 @@ def save_leaderboard_and_report(
             else (f"Parse `{p_pct:.1f}%`" if p_pct is not None else "-")
         )
         _, hw_label = _extract_hw_label(item)
+        tp_pps = m.get("throughput_pages_per_sec")
+        if tp_pps is not None:
+            tp_note = (
+                f" | System Throughput (Max Resource c={m.get('throughput_concurrency')}, {m.get('throughput_pages')} pages): "
+                f"**`{float(tp_pps):.2f} pages/sec`** (`{float(m.get('throughput_pages_per_min', 0.0)):.1f} pages/min`, `{float(m.get('throughput_pages_per_day', 0.0)):,.0f} pages/day`)"
+            )
+        else:
+            tp_note = (
+                f" | Effective Speed (c={m.get('effective_concurrency', 1)}): "
+                f"`{float(m.get('pages_per_sec', 0.0)):.2f} pages/sec` (`{m['pages_per_min']:.1f} pages/min`, `{m['pages_per_day']:,.0f} pages/day`)"
+            )
         md_lines.extend([
             f"### `{spec['name']}` ({spec['display_name']})",
-            f"- **ฮาร์ดแวร์ที่รัน**: `{hw_label}` (profile: `{spec.get('hardware_profile') or 'default'}`)",
+            f"- **ฮาร์ดแวร์ที่รัน**: `{hw_label}` (profile: `{spec.get('hardware_profile') or 'default'}` | speed_mode: `{m.get('speed_mode', 'configured')}`)",
             (
                 f"- **แกนที่ 1 (การอ่านข้อความ)**: CER `{m['micro_cer'] * 100:.2f}%` | Char Acc `{m['char_accuracy_pct']:.2f}%` | "
                 f"Word F1 `{float(m.get('micro_word_f1', 0.0)) * 100:.2f}%` | Thai WER `{m['micro_thai_wer'] * 100:.2f}%` | "
@@ -276,7 +305,7 @@ def save_leaderboard_and_report(
                 f"Completeness `{m['avg_completeness_ratio'] * 100:.1f}%` (หน้าข้อความหายผิดปกติ: `{m['recall_warning_pages']}` หน้า)"
             ),
             f"- **แกนที่ 2 (โครงสร้างตาราง)**: TEDS `{teds_desc}` | พบตาราง `{m.get('pages_with_pred_tables', 0)}` หน้า (`{m.get('total_pred_tables', m.get('pages_with_pred_tables', 0))}` ตาราง) | {grid_desc}",
-            f"- **ความเร็วและปริมาณงาน**: Latency p95 **`{m['latency_p95_ms']:.1f} ms`** (`{m['latency_p95_s']:.2f} s`) | Throughput `{m['pages_per_min']:.1f} pages/min` (**`{m['pages_per_day']:,.0f} pages/day`**) | `{m['chars_per_sec']:.1f} chars/s`",
+            f"- **ความเร็วและปริมาณงาน**: Single-Page Latency p95 **`{m['latency_p95_ms']:.1f} ms`** (`{m['latency_p95_s']:.2f} s`){tp_note} | `{m['chars_per_sec']:.1f} chars/s`",
             f"- **วงจรโหลด/คืนพื้นที่**: Pull `{m['pull_time_s']:.1f} s` | Load/Ready `{m['load_ready_time_s']:.1f} s` | Disk `{m['model_disk_gb']:.2f} GB` | Purged `{m['purged_freed_gb']:.2f} GB` (`{m['weights_purged']}`)",
             f"- **ทรัพยากรเครื่อง**: CPU avg `{sys_sum.get('cpu_avg_pct', 0.0):.1f}%` | RAM peak `{sys_sum.get('ram_peak_used_gb', 0.0):.1f} GB` | Bottleneck: `{b['primary_bottleneck']}`",
             f"- **โฟลเดอร์รูปไฮไลต์**: `{item['diff_images_dir']}` (10 หน้าที่ผิดเยอะสุด: `{item['worst_10_dir']}`)",

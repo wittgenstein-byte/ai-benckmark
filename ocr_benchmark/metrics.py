@@ -332,6 +332,16 @@ class ModelAggregateMetrics:
     table_grid_strict_pct: float | None = None
     table_row_consistency_pct: float | None = None
     table_overflow_count: int = 0
+    # Speed benchmark protocol metadata (Single-Page Latency c=1 vs Separate System Throughput)
+    speed_mode: str = "configured"
+    effective_concurrency: int = 1
+    throughput_concurrency: int | None = None
+    throughput_pages: int | None = None
+    throughput_wall_s: float | None = None
+    throughput_pages_per_sec: float | None = None
+    throughput_pages_per_min: float | None = None
+    throughput_pages_per_day: float | None = None
+    throughput_latency_p95_ms: float | None = None
 
 
 def evaluate_page(
@@ -468,6 +478,9 @@ def aggregate_model_metrics(
     model_disk_gb: float = 0.0,
     purged_freed_gb: float = 0.0,
     weights_purged: bool = False,
+    speed_mode: str = "configured",
+    effective_concurrency: int = 1,
+    throughput_stats: dict[str, Any] | None = None,
 ) -> ModelAggregateMetrics:
     """Aggregate per-page Two-Track evaluations into leaderboard-ready accuracy and p95-only speed metrics."""
     n = len(pages)
@@ -611,6 +624,15 @@ def aggregate_model_metrics(
         table_grid_strict_pct=table_grid_strict_pct,
         table_row_consistency_pct=table_row_consistency_pct,
         table_overflow_count=table_overflow_count,
+        speed_mode=speed_mode,
+        effective_concurrency=effective_concurrency,
+        throughput_concurrency=(throughput_stats or {}).get("concurrency"),
+        throughput_pages=(throughput_stats or {}).get("pages"),
+        throughput_wall_s=(throughput_stats or {}).get("wall_s"),
+        throughput_pages_per_sec=(throughput_stats or {}).get("pages_per_sec"),
+        throughput_pages_per_min=(throughput_stats or {}).get("pages_per_min"),
+        throughput_pages_per_day=(throughput_stats or {}).get("pages_per_day"),
+        throughput_latency_p95_ms=(throughput_stats or {}).get("latency_p95_ms"),
     )
 
 

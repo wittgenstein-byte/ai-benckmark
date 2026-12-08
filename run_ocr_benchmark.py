@@ -155,6 +155,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run non-vLLM local OCR pipelines in short-lived subprocesses so memory is released after each model.",
     )
     parser.add_argument(
+        "--speed-mode",
+        choices=["latency", "throughput", "both", "configured"],
+        default="latency",
+        help="Speed benchmark rule: 'latency' (default, concurrency=1 for Single-Page p95), 'throughput' (max concurrency Pages/sec), 'both' (latency c=1 + separate throughput burst), or 'configured'.",
+    )
+    parser.add_argument(
+        "--throughput-pages",
+        type=int,
+        default=None,
+        help="Number of pages for the separate System Throughput burst when --speed-mode both (default: min(sample_size, 20)).",
+    )
+    parser.add_argument(
         "--export-run",
         type=str,
         default=None,
@@ -244,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
                 hf_token=hf_token,
                 on_progress=_emit_line,
                 ignore_mem_guard=bool(job.get("ignore_mem_guard", False)),
+                speed_mode=str(job.get("speed_mode", "configured")),
+                throughput_pages=job.get("throughput_pages"),
             )
         )
         print("__OCR_RESULT__:" + json.dumps({"payload": res_payload, "paused": w_paused}, ensure_ascii=False), flush=True)
@@ -368,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
                     "backend_override": backend_override,
                     "auto_git_commit": bench_cfg.auto_git_commit,
                     "resume_run_id": args.run_id,
+                    "speed_mode": args.speed_mode,
+                    "throughput_pages": args.throughput_pages,
                 }
             )
         serve_ui(controller, host=args.host, port=args.port)
@@ -388,6 +404,8 @@ def main(argv: list[str] | None = None) -> int:
             hf_token=hf_token,
             isolate_local_models=args.isolate_local_models,
             ignore_mem_guard=args.ignore_mem_guard,
+            speed_mode=args.speed_mode,
+            throughput_pages=args.throughput_pages,
         )
     )
 

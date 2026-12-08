@@ -423,6 +423,8 @@ class BenchmarkUIController:
             limit = int(sample_size) if sample_size else None
             backend_override = req.get("backend_override", self.default_backend)
             resume_run_id = req.get("resume_run_id") or None
+            speed_mode = str(req.get("speed_mode") or "latency")
+            throughput_pages = int(req["throughput_pages"]) if req.get("throughput_pages") else None
             run_id = resume_run_id or generate_run_id()
 
             cfg_copy = OCRBenchmarkConfig(**vars(self.bench_config))
@@ -452,6 +454,8 @@ class BenchmarkUIController:
                         pause_event=self._pause_event,
                         on_progress=self._on_progress,
                         isolate_local_models=(backend_override != "mock"),
+                        speed_mode=speed_mode,
+                        throughput_pages=throughput_pages,
                     )
                 )
             except Exception as exc:

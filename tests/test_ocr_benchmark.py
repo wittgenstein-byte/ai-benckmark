@@ -2260,6 +2260,64 @@ class TestMultiMachineDecoupling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 merge_runs([Path(res_a["run_dir"]), Path(res_c["run_dir"])], tmp_path / "out_fail" / "run_bad", cfg_a)
 
+    def test_speed_mode_latency_and_separate_throughput(self) -> None:
+        from ocr_benchmark.runner import run_ocr_suite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = OCRBenchmarkConfig(
+                sample_size=4,
+                warmup_pages=0,
+                checkpoint_every_n=2,
+                data_dir=str(tmp_path / "data"),
+                output_dir=str(tmp_path / "out"),
+                save_diff_images=False,
+            )
+            spec = OCRModelSpec(
+                name="openthai-ocr-md-2.2",
+                display_name="OpenThai MD 2.2",
+                engine_type="mock",
+                concurrency=8,
+            )
+
+            res_lat = asyncio.run(
+                run_ocr_suite(
+                    cfg,
+                    [spec],
+                    run_id="run_lat",
+                    backend_override="mock",
+                    use_docker=False,
+                    limit=4,
+                    speed_mode="latency",
+                )
+            )
+            m_lat = res_lat["results"][0]["metrics"]
+            self.assertEqual(m_lat["speed_mode"], "latency")
+            self.assertEqual(m_lat["effective_concurrency"], 1)
+            self.assertIsNone(m_lat["throughput_pages_per_sec"])
+
+            res_both = asyncio.run(
+                run_ocr_suite(
+                    cfg,
+                    [spec],
+                    run_id="run_both",
+                    backend_override="mock",
+                    use_docker=False,
+                    limit=4,
+                    speed_mode="both",
+                    throughput_pages=4,
+                )
+            )
+            m_both = res_both["results"][0]["metrics"]
+            self.assertEqual(m_both["speed_mode"], "both")
+            self.assertEqual(m_both["effective_concurrency"], 1)
+            self.assertEqual(m_both["throughput_concurrency"], 8)
+            self.assertEqual(m_both["throughput_pages"], 4)
+            self.assertGreater(m_both["throughput_pages_per_sec"], 0.0)
+            rep_md = Path(res_both["written"]["report_md"]).read_text(encoding="utf-8")
+            self.assertIn("c=1 + c=8 (max)", rep_md)
+            self.assertIn("Pages/sec", rep_md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ from ocr_benchmark.dataset import (
 from ocr_benchmark.engines import _extract_typhoon_text_and_boxes, create_ocr_engine
 from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
 from ocr_benchmark.lifecycle import DockerModelOrchestrator, pull_model_weights, purge_model_weights
-from ocr_benchmark.metrics import PageEvalMetrics, aggregate_model_metrics, evaluate_page
+from ocr_benchmark.metrics import PageEvalMetrics, aggregate_model_metrics, evaluate_page, percentile_95
 from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
 from ocr_benchmark.visualizer import populate_worst_k_images, render_page_diff_artifacts, sanitize_slug
 
@@ -53,6 +53,8 @@ async def run_single_model(
     on_progress: ProgressCallback | None = None,
     hw_info: HardwareInfo | None = None,
     ignore_mem_guard: bool = False,
+    speed_mode: str = "configured",
+    throughput_pages: int | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Execute one model's full lifecycle; returns (result_payload, paused_early)."""
 
@@ -139,7 +141,8 @@ async def run_single_model(
         if backend_override != "mock":
             monitor.start()
         inf_start_t = time.perf_counter()
-        semaphore = asyncio.Semaphore(spec.concurrency)
+        eval_concurrency = 1 if speed_mode in {"latency", "both"} else max(1, spec.concurrency)
+        semaphore = asyncio.Semaphore(eval_concurrency)
         write_lock = asyncio.Lock()
         new_completed_since_cp = 0
 
@@ -284,9 +287,74 @@ async def run_single_model(
             elapsed_s=total_inference_s,
             status="completed",
         )
+
+        # Optional separate System Throughput phase (reuses loaded model/container before purge)
+        throughput_stats: dict[str, Any] | None = None
+        if speed_mode == "both":
+            tp_conc = max(1, spec.concurrency)
+            tp_limit = throughput_pages if throughput_pages is not None else min(len(samples), 20)
+            tp_samples = samples[: max(1, min(len(samples), tp_limit))]
+            _emit("throughput_bench", completed_pages=0, total_pages=len(tp_samples))
+            tp_sem = asyncio.Semaphore(tp_conc)
+            tp_latencies: list[float] = []
+            tp_ok_count = 0
+            tp_lock = asyncio.Lock()
+
+            async def _tp_one(sample: OCRSample) -> None:
+                nonlocal tp_ok_count
+                if pause_event is not None and pause_event.is_set():
+                    return
+                async with tp_sem:
+                    pred = await engine.predict_page(
+                        Path(sample.image_path),
+                        spec,
+                        timeout_s=effective_timeout_s,
+                        ground_truth_hint=sample.ground_truth,
+                    )
+                    async with tp_lock:
+                        if pred.success:
+                            tp_ok_count += 1
+                            tp_latencies.append(pred.latency_ms)
+
+            tp_start_t = time.perf_counter()
+            await asyncio.gather(*[asyncio.create_task(_tp_one(s)) for s in tp_samples])
+            tp_wall_s = max(time.perf_counter() - tp_start_t, 1e-6)
+            tp_pps = tp_ok_count / tp_wall_s
+            throughput_stats = {
+                "concurrency": tp_conc,
+                "pages": tp_ok_count,
+                "wall_s": round(tp_wall_s, 3),
+                "pages_per_sec": round(tp_pps, 4),
+                "pages_per_min": round(tp_pps * 60.0, 2),
+                "pages_per_day": round(tp_pps * 86400.0, 1),
+                "latency_p95_ms": round(percentile_95(tp_latencies), 2) if tp_latencies else None,
+            }
+        elif speed_mode == "throughput":
+            succ_cnt = sum(1 for pm in page_metrics_list if pm.success)
+            wall_s = max(total_inference_s, 1e-6)
+            pps = succ_cnt / wall_s
+            throughput_stats = {
+                "concurrency": eval_concurrency,
+                "pages": succ_cnt,
+                "wall_s": round(wall_s, 3),
+                "pages_per_sec": round(pps, 4),
+                "pages_per_min": round(pps * 60.0, 2),
+                "pages_per_day": round(pps * 86400.0, 1),
+                "latency_p95_ms": round(percentile_95([pm.latency_ms for pm in page_metrics_list if pm.success]), 2)
+                if succ_cnt
+                else None,
+            }
+
         cp_mgr.telemetry_path.write_text(
             json.dumps(
-                {"hardware": asdict(hw), "system": asdict(sys_summary), "bottleneck": asdict(bottleneck)},
+                {
+                    "hardware": asdict(hw),
+                    "speed_mode": speed_mode,
+                    "effective_concurrency": eval_concurrency,
+                    "throughput_benchmark": throughput_stats,
+                    "system": asdict(sys_summary),
+                    "bottleneck": asdict(bottleneck),
+                },
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -318,6 +386,9 @@ async def run_single_model(
         model_disk_gb=pull_res.disk_gb,
         purged_freed_gb=freed_gb,
         weights_purged=purged_ok,
+        speed_mode=speed_mode,
+        effective_concurrency=eval_concurrency,
+        throughput_stats=throughput_stats,
     )
 
     _emit("committing", completed_pages=len(ordered_records), total_pages=total_pages)
@@ -359,6 +430,8 @@ def _run_single_model_in_subprocess(
     hf_token: str | None,
     ignore_mem_guard: bool,
     on_progress: ProgressCallback | None,
+    speed_mode: str = "configured",
+    throughput_pages: int | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Execute one local-pipeline model in an isolated child process so 100% RAM/VRAM is freed on exit."""
     entry_script = Path(__file__).resolve().parent.parent / "run_ocr_benchmark.py"
@@ -372,6 +445,8 @@ def _run_single_model_in_subprocess(
             "backend_override": backend_override,
             "use_docker": use_docker,
             "ignore_mem_guard": ignore_mem_guard,
+            "speed_mode": speed_mode,
+            "throughput_pages": throughput_pages,
         }
         job_path.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
         child_env = dict(os.environ)
@@ -426,6 +501,8 @@ async def run_ocr_suite(
     on_progress: ProgressCallback | None = None,
     isolate_local_models: bool = False,
     ignore_mem_guard: bool = False,
+    speed_mode: str = "configured",
+    throughput_pages: int | None = None,
 ) -> dict[str, Any]:
     """Run selected OCR/VLM models sequentially with ephemeral pull/run/commit/purge."""
     active_run_id = run_id or generate_run_id()
@@ -488,6 +565,8 @@ async def run_ocr_suite(
                     token,
                     ignore_mem_guard,
                     on_progress,
+                    speed_mode,
+                    throughput_pages,
                 )
             else:
                 result_payload, paused = await run_single_model(
@@ -502,6 +581,8 @@ async def run_ocr_suite(
                     pause_event=pause_event,
                     on_progress=on_progress,
                     ignore_mem_guard=ignore_mem_guard,
+                    speed_mode=speed_mode,
+                    throughput_pages=throughput_pages,
                 )
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"

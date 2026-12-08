@@ -205,6 +205,13 @@
   <label>จำนวนหน้า:
     <input id="sampleSizeInput" type="number" min="1" max="771" value="100" style="width:80px">
   </label>
+  <label>Speed Mode:
+    <select id="speedModeSelect" title="Single-Page Latency (c=1) หรือทดสอบ System Throughput แยกช่วง">
+      <option value="latency">Single-Page Latency (c=1)</option>
+      <option value="both">Latency (c=1) + Throughput Burst</option>
+      <option value="throughput">Max Throughput (Pages/sec)</option>
+    </select>
+  </label>
   <label style="display:flex;align-items:center;gap:6px;font-size:0.86rem;">
     <input id="autoCommitChk" type="checkbox"> Auto Git Commit
   </label>
@@ -243,6 +250,7 @@
           <th>#</th>
           <th>โมเดล</th>
           <th>GPU / เครื่อง</th>
+          <th>Mode</th>
           <th class="num">CER (%)</th>
           <th class="num">Char Acc (%)</th>
           <th class="num">Word F1 (%)</th>
@@ -254,6 +262,7 @@
           <th class="num">Render%</th>
           <th class="num">Latency p95 (ms)</th>
           <th class="num">TTFT p95 (ms)</th>
+          <th class="num">Pages / sec</th>
           <th class="num">Pages / Min</th>
           <th class="num">Pages / Day</th>
           <th class="num">ลบไฟล์คืน (GB)</th>
@@ -456,6 +465,16 @@ async function loadLeaderboard() {
     const sys = item.system || {};
     const gpuBase = (hw.gpu_name || sys.gpu_name || 'CPU').replace(/^NVIDIA\s+/, '');
     const hwLabel = hw.hostname ? `${gpuBase} @${hw.hostname}` : gpuBase;
+    const tpPps = m.throughput_pages_per_sec;
+    const tpC = m.throughput_concurrency;
+    const effC = m.effective_concurrency ?? 1;
+    const sMode = m.speed_mode || 'configured';
+    const modeLabel = (tpPps != null && tpC != null)
+      ? (sMode === 'both' ? `c=${effC} + c=${tpC}` : `c=${tpC} (max)`)
+      : `c=${effC} (${sMode})`;
+    const ppsVal = (tpPps != null ? tpPps : (m.pages_per_sec ?? 0)).toFixed(2);
+    const ppmVal = (m.throughput_pages_per_min != null ? m.throughput_pages_per_min : m.pages_per_min).toFixed(1);
+    const ppdVal = Math.round(m.throughput_pages_per_day != null ? m.throughput_pages_per_day : m.pages_per_day).toLocaleString();
     const wordF1 = ((m.micro_word_f1 ?? 0) * 100).toFixed(2);
     const trueDel = m.total_true_deletions ?? m.total_deletions;
     const relocCh = m.total_relocated_chars ?? 0;
@@ -469,6 +488,7 @@ async function loadLeaderboard() {
       <td>${idx + 1}</td>
       <td><strong>${escapeHtml(item.model.name)}</strong></td>
       <td><small style="color:var(--muted)">${escapeHtml(hwLabel)}</small></td>
+      <td><small style="color:var(--muted)">${escapeHtml(modeLabel)}</small></td>
       <td class="num">${(m.micro_cer * 100).toFixed(2)}%</td>
       <td class="num"><strong>${m.char_accuracy_pct.toFixed(2)}%</strong></td>
       <td class="num"><strong>${wordF1}%</strong></td>
@@ -480,8 +500,9 @@ async function loadLeaderboard() {
       <td class="num">${renderTxt}${gridDetails}</td>
       <td class="num"><strong>${m.latency_p95_ms.toFixed(1)}</strong></td>
       <td class="num">${m.ttft_p95_ms != null ? m.ttft_p95_ms.toFixed(1) : '-'}</td>
-      <td class="num">${m.pages_per_min.toFixed(1)}</td>
-      <td class="num">${Math.round(m.pages_per_day).toLocaleString()}</td>
+      <td class="num"><strong>${ppsVal}</strong></td>
+      <td class="num">${ppmVal}</td>
+      <td class="num">${ppdVal}</td>
       <td class="num">${m.weights_purged ? m.purged_freed_gb.toFixed(2) + ' GB' : 'retained'}</td>
     `;
     tbody.appendChild(tr);
@@ -791,10 +812,11 @@ function escapeHtml(str) {
 async function startRun() {
   const sampleSize = parseInt(document.getElementById('sampleSizeInput').value || '100', 10);
   const autoCommit = document.getElementById('autoCommitChk').checked;
+  const speedMode = document.getElementById('speedModeSelect').value || 'latency';
   const res = await fetchJson('/api/control/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({sample_size: sampleSize, auto_git_commit: autoCommit})
+    body: JSON.stringify({sample_size: sampleSize, auto_git_commit: autoCommit, speed_mode: speedMode})
   });
   if (res.run_id) currentRunId = res.run_id;
   await refreshRuns();
