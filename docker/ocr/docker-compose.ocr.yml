@@ -14,13 +14,15 @@ services:
       - no-new-privileges:true
     gpus: all
     ports:
-      - "127.0.0.1:${OCR_UI_PORT:-8080}:8080"
+      - "0.0.0.0:${OCR_UI_PORT:-8080}:8080"
     networks:
       - ocr-bench-net
     env_file:
       - ../../.env
     environment:
       HOME: /tmp
+      USER: ocr
+      LOGNAME: ocr
       XDG_CACHE_HOME: /tmp/.cache
       OCR_DOCKER_NETWORK: ocr-bench-net
       HOST_REPO_ROOT: "${HOST_REPO_ROOT:-}"

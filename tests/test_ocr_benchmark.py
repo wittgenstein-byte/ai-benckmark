@@ -622,7 +622,9 @@ class TestSecurityHardening(unittest.TestCase):
                 raise RuntimeError("operator torchvision::nms does not exist")
             return fake_docling
 
+        clean_env = {k: v for k, v in os.environ.items() if k not in {"USER", "LOGNAME"}}
         with (
+            patch.dict(os.environ, clean_env, clear=True),
             patch.dict(sys.modules, {"docling": fake_docling}),
             patch("builtins.__import__", side_effect=_fail_on_easyocr),
         ):
@@ -630,6 +632,8 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("RuntimeError", res["detail"])
             self.assertIn("torchvision::nms", res["detail"])
+            self.assertEqual(os.environ.get("USER"), "ocr")
+            self.assertEqual(os.environ.get("LOGNAME"), "ocr")
 
 
 class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):

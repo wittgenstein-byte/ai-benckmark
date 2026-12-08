@@ -37,8 +37,19 @@ def measure_dir_size_gb(path: Path) -> float:
     return total_bytes / (1024**3)
 
 
+def ensure_nonroot_user_env() -> None:
+    """Populate HOME/USER/LOGNAME so getpass.getuser() and expanduser('~') work for unmapped Docker UIDs."""
+    if not os.environ.get("HOME"):
+        os.environ["HOME"] = "/tmp"
+    if not os.environ.get("USER"):
+        os.environ["USER"] = "ocr"
+    if not os.environ.get("LOGNAME"):
+        os.environ["LOGNAME"] = os.environ["USER"]
+
+
 def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
     """Point HuggingFace, PaddleX, EasyOCR, Torch, and Tesseract caches inside `cache_dir`."""
+    ensure_nonroot_user_env()
     hf_dir = cache_dir / "hf"
     paddle_dir = cache_dir / "paddlex"
     easyocr_dir = cache_dir / "easyocr"
@@ -48,6 +59,9 @@ def build_ephemeral_env(cache_dir: Path) -> dict[str, str]:
     for d in (hf_dir, paddle_dir, easyocr_dir, torch_dir, inductor_dir, tess_dir):
         d.mkdir(parents=True, exist_ok=True)
     return {
+        "HOME": os.environ["HOME"],
+        "USER": os.environ["USER"],
+        "LOGNAME": os.environ["LOGNAME"],
         "HF_HOME": str(hf_dir),
         "HUGGINGFACE_HUB_CACHE": str(hf_dir / "hub"),
         "PADDLE_PDX_CACHE_HOME": str(paddle_dir),

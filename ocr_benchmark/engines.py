@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ocr_benchmark.config import OCRModelSpec
+from ocr_benchmark.lifecycle import ensure_nonroot_user_env
 
 
 @dataclass
@@ -857,6 +858,7 @@ class DoclingEasyOCREngine(OCREngineAdapter):
         with DoclingEasyOCREngine._DOCLING_LOCK:
             if self._converter is not None:
                 return self._converter
+            ensure_nonroot_user_env()
             from docling.datamodel.base_models import InputFormat  # type: ignore
             from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions  # type: ignore
             from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption  # type: ignore
@@ -1319,6 +1321,7 @@ class PaddleOCRV5ThaiEngine(OCREngineAdapter):
         with self._init_lock:
             if self._ocr is not None:
                 return self._ocr
+            ensure_nonroot_user_env()
             opts = self._spec.engine_options
             use_gpu = bool(opts.get("use_gpu", False))
             if not use_gpu and not bool(opts.get("enable_mkldnn", False)):

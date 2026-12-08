@@ -27,6 +27,8 @@ docker run --rm -it \
   --gpus all \
   --network ocr-bench-net \
   -e HOME=/tmp \
+  -e USER=ocr \
+  -e LOGNAME=ocr \
   -e XDG_CACHE_HOME=/tmp/.cache \
   -e OCR_DOCKER_NETWORK=ocr-bench-net \
   -e HOST_REPO_ROOT="${REPO_ROOT}" \

@@ -13,6 +13,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV=/opt/ocr-venv \
     PATH="/opt/ocr-venv/bin:${PATH}" \
     HOME=/tmp \
+    USER=ocr \
+    LOGNAME=ocr \
     XDG_CACHE_HOME=/tmp/.cache
 
 RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \

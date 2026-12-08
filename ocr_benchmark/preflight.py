@@ -17,7 +17,11 @@ from typing import Any
 
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
-from ocr_benchmark.lifecycle import _read_linux_available_memory_gb, measure_dir_size_gb
+from ocr_benchmark.lifecycle import (
+    _read_linux_available_memory_gb,
+    ensure_nonroot_user_env,
+    measure_dir_size_gb,
+)
 
 
 def _probe_hf_repo(
@@ -52,6 +56,7 @@ def _probe_hf_repo(
 
 def _probe_local_engine(engine_type: str) -> dict[str, Any]:
     """Verify local Python/CLI OCR engine dependencies without downloading model weights."""
+    ensure_nonroot_user_env()
     if engine_type == "tesseract":
         tess_bin = shutil.which("tesseract")
         if not tess_bin:
@@ -234,6 +239,7 @@ def run_preflight_checks(
     hw_info: HardwareInfo | None = None,
 ) -> dict[str, Any]:
     """Run non-destructive readiness checks across host memory, disk, vLLM CUDA, engines, and HF repos."""
+    ensure_nonroot_user_env()
     data_dir = Path(bench_config.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     disk = shutil.disk_usage(data_dir)
