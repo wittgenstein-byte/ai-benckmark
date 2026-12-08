@@ -63,6 +63,7 @@ class TestOCRConfig(unittest.TestCase):
                 "akson-ocr-lite",
                 "openthai-ocr-md-2.0",
                 "openthai-ocr-md-2.1",
+                "openthai-ocr-md-2.2",
                 "typhoon-ocr-2",
                 "qwen36-35b-a3b-vlm",
                 "docling-easyocr",
@@ -78,7 +79,7 @@ class TestOCRConfig(unittest.TestCase):
 
     def test_yaml_fallback_loads_sibling_json_when_pyyaml_absent(self) -> None:
         bench_cfg, models = load_ocr_config("configs/ocr_models.yaml")
-        self.assertEqual(len(models), 9)
+        self.assertEqual(len(models), 10)
         self.assertEqual(bench_cfg.sample_size, 100)
 
 

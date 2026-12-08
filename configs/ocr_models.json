@@ -113,6 +113,41 @@
       "purge_after_run": true
     },
     {
+      "name": "openthai-ocr-md-2.2",
+      "display_name": "OpenThai OCR Markdown 2.2 (0.63B BF16)",
+      "engine_type": "openthai_md",
+      "hf_repo_id": "iapp/OpenThai2.2-OCR-Markdown-20261127",
+      "revision": "main",
+      "container_group": "vllm-spark",
+      "base_url": "http://127.0.0.1:${VLLM_PORT:-8000}/v1",
+      "api_key": "${VLLM_API_KEY}",
+      "vllm_serve_args": [
+        "--served-model-name",
+        "openthai-ocr-md-2.2",
+        "--trust-remote-code",
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.25",
+        "--max-num-seqs",
+        "16",
+        "--max-model-len",
+        "16384",
+        "--limit-mm-per-prompt",
+        "{\"image\": 1}"
+      ],
+      "user_prompt": "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>",
+      "temperature": 0.0,
+      "max_tokens": 8192,
+      "concurrency": 8,
+      "extra_body": {
+        "repetition_penalty": 1.1,
+        "top_k": 1,
+        "skip_special_tokens": false
+      },
+      "purge_after_run": true
+    },
+    {
       "name": "typhoon-ocr-2",
       "display_name": "Typhoon OCR 2 (2B BF16)",
       "engine_type": "vllm_vision",
