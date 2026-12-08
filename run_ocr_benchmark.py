@@ -340,14 +340,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.re_evaluate:
-        target_names = [m.name for m in _select_models(args, models)] if (args.models or args.all_models) else None
-        summary = re_evaluate_run(
-            bench_config=bench_cfg,
-            run_id=args.run_id,
-            model_names=target_names,
-            configured_models=models,
-            save_diffs=bench_cfg.save_diff_images,
-        )
+        try:
+            summary = re_evaluate_run(
+                bench_config=bench_cfg,
+                run_id=args.run_id,
+                model_names=args.models,
+                instance_tag=args.instance_tag,
+                configured_models=models,
+                save_diffs=bench_cfg.save_diff_images,
+            )
+        except ValueError as exc:
+            print(f"[Re-eval] {exc}", file=sys.stderr)
+            return 2
         print(f"\n=== OCR Two-Track Re-Evaluation Complete: {summary['run_id']} ({summary['sample_size']} pages) ===")
         for item in summary["results"]:
             m = item["metrics"]

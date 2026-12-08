@@ -1791,11 +1791,11 @@ class TestTwoTrackTableReEvalAndBBoxOverlay(unittest.TestCase):
             self.assertIn("RowCons (%)", rep_md)
             self.assertIn("| 0 / 0 | - | - | - | - |", rep_md)
             leaderboard = json.loads(written["leaderboard_json"].read_text(encoding="utf-8"))
-            from ocr_benchmark._editdist import safe_package_version
+            from importlib.metadata import version
 
             metadata = leaderboard["metadata"]
-            self.assertEqual(metadata["pythainlp_version"], safe_package_version("pythainlp"))
-            self.assertEqual(metadata["rapidfuzz_version"], safe_package_version("rapidfuzz"))
+            self.assertEqual(metadata["pythainlp_version"], version("pythainlp"))
+            self.assertEqual(metadata["rapidfuzz_version"], version("rapidfuzz"))
             self.assertEqual(metadata["generated_at_utc"], leaderboard["generated_at_utc"])
             self.assertEqual(datetime.fromisoformat(metadata["generated_at_utc"]).utcoffset(), timedelta(0))
 
@@ -2244,6 +2244,46 @@ class TestMultiMachineDecoupling(unittest.TestCase):
             self.assertIsNotNone(diff)
             self.assertTrue(diff["diff_image_url"].startswith("/api/media/out/"))
 
+            merged_predictions = next((merged_dir / "models" / "openthai-ocr-md-2_2_a2000").glob("predictions.jsonl"))
+            sample = json.loads(merged_predictions.read_text().splitlines()[0])
+            html = Path(sample["diff_html_path"])
+            self.assertTrue(html.is_relative_to(merged_dir))
+            self.assertTrue(html.is_file())
+            self.assertTrue(Path(sample["annotated_image_path"]).is_file())
+
+            from shutil import copytree
+            different_gt = tmp_path / "different_gt"
+            copytree(Path(res_b["run_dir"]), different_gt)
+            reference_path = different_gt / "sample_manifest_100.json"
+            original_manifest = json.loads(reference_path.read_text())
+            for field in ("ground_truth", "ground_truth_table"):
+                altered = json.loads(json.dumps(original_manifest))
+                altered["samples"][0][field] += "changed"
+                reference_path.write_text(json.dumps(altered))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Manifest mismatch"):
+                    merge_runs([Path(res_a["run_dir"]), different_gt], tmp_path / field, cfg_a)
+
+            reference_path.write_text(json.dumps(original_manifest))
+            prediction_path = next(different_gt.glob("models/*/predictions.jsonl"))
+            original_predictions = prediction_path.read_text()
+            records = [json.loads(line) for line in original_predictions.splitlines()]
+            records[0]["ground_truth"] += "old worker override"
+            prediction_path.write_text("\n".join(map(json.dumps, records)))
+            with self.assertRaisesRegex(ValueError, "Saved reference mismatch"):
+                merge_runs([Path(res_a["run_dir"]), different_gt], tmp_path / "stale_manifest", cfg_a)
+            prediction_path.write_text(original_predictions)
+
+            # A report built on a different host keeps the evaluation versions from the sources.
+            old_leaderboard_path = different_gt / "leaderboard.json"
+            old_leaderboard = json.loads(old_leaderboard_path.read_text())
+            old_leaderboard["models"][0]["evaluation_metadata"]["rapidfuzz_version"] = "other-version"
+            old_leaderboard_path.write_text(json.dumps(old_leaderboard))
+            reference_path.write_text(json.dumps(original_manifest))
+            mixed = merge_runs([Path(res_a["run_dir"]), different_gt], tmp_path / "versions", cfg_a)
+            metadata = json.loads(Path(mixed["written"]["leaderboard_json"]).read_text())
+            self.assertIsNone(metadata["metadata"]["rapidfuzz_version"])
+            self.assertIn("other-version", {m["evaluation_metadata"]["rapidfuzz_version"] for m in metadata["models"]})
+
             # Manifest mismatch must fail unless allow_partial_manifest=True
             cfg_mismatch = OCRBenchmarkConfig(
                 sample_size=2,
@@ -2259,6 +2299,70 @@ class TestMultiMachineDecoupling(unittest.TestCase):
                 )
             with self.assertRaises(ValueError):
                 merge_runs([Path(res_a["run_dir"]), Path(res_c["run_dir"])], tmp_path / "out_fail" / "run_bad", cfg_a)
+
+    def test_tagged_cli_reevaluation_preserves_speed_and_hardware(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from run_ocr_benchmark import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = [
+                "--config", "configs/ocr_models_a2000.json",
+                "--data-dir", str(root / "data"), "--output-dir", str(root / "runs"),
+                "--run-id", "tagged", "--models", "openthai-ocr-md-2.2",
+                "--instance-tag", "a2000",
+            ]
+            with redirect_stdout(StringIO()):
+                self.assertEqual(main(args + ["--backend", "mock", "--limit", "2",
+                                              "--speed-mode", "both"]), 0)
+            leaderboard = root / "runs" / "tagged" / "leaderboard.json"
+            before = json.loads(leaderboard.read_text())["models"][0]
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(args + ["--re-evaluate"]), 0)
+            self.assertIn("[Re-eval] Processing openthai-ocr-md-2.2@a2000", output.getvalue())
+            after = json.loads(leaderboard.read_text())["models"][0]
+            self.assertEqual(before["model"], after["model"])
+            self.assertTrue(before["hardware"])
+            self.assertEqual(before["hardware"], after["hardware"])
+            for key in ("speed_mode", "effective_concurrency", "latency_p95_ms", "throughput_pages_per_sec"):
+                self.assertEqual(before["metrics"][key], after["metrics"][key])
+            self.assertEqual(after["metrics"]["speed_mode"], "both")
+            self.assertIsNotNone(after["metrics"]["throughput_pages_per_sec"])
+            self.assertGreater(after["evaluation_metadata"]["evaluated_at_utc"],
+                               before["evaluation_metadata"]["evaluated_at_utc"])
+
+            snapshot = leaderboard.read_bytes()
+            error = StringIO()
+            wrong_tag = args[:-1] + ["missing", "--re-evaluate"]
+            with redirect_stderr(error):
+                self.assertEqual(main(wrong_tag), 2)
+            self.assertIn("no saved predictions", error.getvalue())
+            self.assertEqual(leaderboard.read_bytes(), snapshot)
+
+    def test_resume_rejects_changed_manifest_and_speed_before_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = OCRBenchmarkConfig(sample_size=2, warmup_pages=0, save_diff_images=False,
+                                     data_dir=str(root / "data"), output_dir=str(root / "runs"))
+            spec = OCRModelSpec(name="mock", display_name="Mock", engine_type="mock")
+            kwargs = dict(bench_config=cfg, models=[spec], run_id="resume",
+                          backend_override="mock", use_docker=False)
+            asyncio.run(run_ocr_suite(**kwargs, limit=2, speed_mode="configured"))
+            run_dir = root / "runs" / "resume"
+            files = [run_dir / "sample_manifest_100.json", run_dir / "leaderboard.json",
+                     run_dir / "models" / "mock" / "predictions.jsonl"]
+            before = [path.read_bytes() for path in files]
+            with self.assertRaisesRegex(ValueError, "different sample manifest"):
+                asyncio.run(run_ocr_suite(**kwargs, limit=1, speed_mode="configured"))
+            with self.assertRaisesRegex(ValueError, "different benchmark settings"):
+                asyncio.run(run_ocr_suite(**kwargs, limit=2, speed_mode="both"))
+            self.assertEqual([path.read_bytes() for path in files], before)
+            with patch("ocr_benchmark.runner.run_single_model") as run_model:
+                resumed = asyncio.run(run_ocr_suite(**kwargs, limit=2, speed_mode="configured"))
+                run_model.assert_not_called()
+            self.assertEqual(resumed["models_completed"], 1)
 
     def test_speed_mode_latency_and_separate_throughput(self) -> None:
         from ocr_benchmark.runner import run_ocr_suite

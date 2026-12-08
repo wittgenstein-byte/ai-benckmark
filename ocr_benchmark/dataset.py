@@ -379,13 +379,15 @@ def resolve_dataset_image_path(raw_path: str, cache_dir: Path) -> Path:
 
 
 def compute_manifest_fingerprint(manifest: dict[str, Any]) -> str:
-    """Return a deterministic SHA-256 fingerprint of the sampled document list."""
+    """Fingerprint document order and scoring annotations, independent of machine paths."""
+    fields = ("doc_id", "config_name", "split_name", "ground_truth", "ground_truth_table")
     samples = [
-        {"doc_id": str(s.get("doc_id", "")), "config_name": str(s.get("config_name", ""))}
-        for s in manifest.get("samples", [])
+        {key: str(sample.get(key) or "") for key in fields}
+        for sample in manifest.get("samples", [])
     ]
-    encoded = json.dumps(samples, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    identity = {"dataset_id": manifest.get("dataset_id"), "samples": samples}
+    encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def prepare_benchmark_dataset(
@@ -398,15 +400,17 @@ def prepare_benchmark_dataset(
     effective_size = limit if limit is not None else config.sample_size
     cache_dir = Path(config.data_dir) / f"dataset_{effective_size}"
     manifest_path = cache_dir / "sample_manifest_100.json"
+    dataset_id = "synthetic://thai-govern-test-ocr" if synthetic_fallback else config.dataset_id
 
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         matches = (
-            manifest.get("sample_size") == effective_size
+            manifest.get("dataset_id") == dataset_id
+            and manifest.get("sample_size") == effective_size
             and manifest.get("sample_seed") == config.sample_seed
             and bool(manifest.get("only_human_verified", True)) == config.only_human_verified
         )
-        if matches or limit is not None:
+        if matches:
             raw_samples = manifest.get("samples", [])[:effective_size]
             loaded = [OCRSample.from_dict(item) for item in raw_samples]
             for sample in loaded:
