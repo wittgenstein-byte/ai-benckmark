@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
 from llm_benchmark.monitor import BottleneckDiagnosis, SystemSummary
-from ocr_benchmark._editdist import safe_package_version
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import ModelAggregateMetrics, compute_paired_bootstrap_ci
 from ocr_benchmark.visualizer import sanitize_slug
@@ -95,16 +95,20 @@ def save_leaderboard_and_report(
 
     generated_at = datetime.now(timezone.utc)
     generated_at_utc = generated_at.isoformat()
+    package_versions = {}
+    for key in ("pythainlp_version", "rapidfuzz_version"):
+        values = {item.get("evaluation_metadata", {}).get(key) for item in sorted_results}
+        package_versions[key] = values.pop() if len(values) == 1 else None
+
     leaderboard_payload = {
         "run_id": run_id,
         "generated_at_utc": generated_at_utc,
         "metadata": {
             "generated_at_utc": generated_at_utc,
-            "pythainlp_version": safe_package_version("pythainlp"),
-            "rapidfuzz_version": safe_package_version("rapidfuzz"),
+            **package_versions,
         },
         "dataset_id": manifest.get("dataset_id", bench_config.dataset_id),
-        "only_human_verified": bench_config.only_human_verified,
+        "only_human_verified": manifest.get("only_human_verified", bench_config.only_human_verified),
         "total_human_verified_found": manifest.get("total_human_verified_found", 771),
         "sample_size": manifest.get("sample_size", len(manifest.get("samples", []))),
         "latency_metric": "p95_only",
@@ -335,6 +339,11 @@ def build_model_result_payload(
         "bottleneck": asdict(bottleneck),
         "commit": commit_entry,
         "hardware": hardware or {},
+        "evaluation_metadata": {
+            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "pythainlp_version": version("pythainlp"),
+            "rapidfuzz_version": version("rapidfuzz"),
+        },
         "diff_images_dir": str(diff_images_dir),
         "worst_10_dir": str(worst_10_dir),
     }

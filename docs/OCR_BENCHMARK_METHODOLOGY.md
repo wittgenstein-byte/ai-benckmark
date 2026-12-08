@@ -99,7 +99,7 @@
 ### แกนที่ 1: ความแม่นยำการอ่านข้อความ (Text Recognition Accuracy)
 - **Micro CER (%)**: $\frac{\sum \text{char\_edits}}{\max(\sum \text{gt\_chars}, 1)} \times 100$ (วัดระดับ corpus รวมทั้ง 100 หน้า) และ **Raw CER (%)** (เทียบก่อน strip markup)
 - **Char Accuracy (%)**: $\max\left(0, 1 - \frac{\sum \text{char\_edits}}{\max(\sum \text{gt\_chars}, \sum \text{pred\_chars}, 1)}\right) \times 100$
-- **Micro Thai WER (%)** และ **Word F1 (%)** คำนวณจากคำที่ตัดด้วย `pythainlp.tokenize.word_tokenize(..., engine="newmm")` โดยใช้ Word Levenshtein distance จาก RapidFuzz และ Word Multiset F1 ที่ไม่ขึ้นกับลำดับคำ เวอร์ชันทั้งสองแพ็กเกจถูกล็อกใน `requirements.txt` และบันทึกพร้อมเวลาสร้างรายงานแบบ UTC ใน `leaderboard.json` ภายใต้ `metadata` ทุกครั้งที่เขียนผล การประเมินซ้ำเฉพาะบางโมเดลอาจเก็บผลเดิมของโมเดลอื่นไว้ในไฟล์เดียวกัน
+- **Micro Thai WER (%)** และ **Word F1 (%)** คำนวณจากคำที่ตัดด้วย `pythainlp.tokenize.word_tokenize(..., engine="newmm")` โดยใช้ Word Levenshtein distance จาก RapidFuzz และ Word Multiset F1 ที่ไม่ขึ้นกับลำดับคำ เวอร์ชันทั้งสองแพ็กเกจถูกล็อกใน `requirements.txt` และบันทึกพร้อมเวลาประเมินแบบ UTC ใน `models[].evaluation_metadata` ของ `leaderboard.json` การ merge เก็บข้อมูลจากต้นทางของแต่ละโมเดล ส่วน `metadata` ระดับรายงานจะแสดงเวอร์ชันเมื่อทราบและตรงกันทุกโมเดล ถ้าเวอร์ชันต่างกันหรือผลเดิมไม่ระบุเวอร์ชัน ค่าระดับรายงานจะเป็น `null`
 - **การแยกข้อความตกหล่นจริง (`True Deletions`) ออกจากข้อความสลับตำแหน่ง (`Relocated Chars`)**: ใช้ 4-gram index จับคู่ท่อนข้อความที่ `delete` กับ `insert` เพื่อแยกกรณีโมเดลอ่านข้อความครบแต่เรียงลำดับ block ต่างจาก GT ออกจากการตกหล่นจริง
 - **Completeness Ratio & Recall Warning**: สัดส่วนความยาว `pred_chars / gt_chars` พร้อมธงเตือนเมื่อ `completeness < 0.85` (สำหรับหน้าที่ `gt_chars >= 20`)
 

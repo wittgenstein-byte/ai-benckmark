@@ -5,7 +5,6 @@ from __future__ import annotations
 import difflib
 import math
 import random
-import re
 from collections import Counter
 from dataclasses import dataclass, fields
 from typing import Any
@@ -68,17 +67,14 @@ def char_edit_distance_and_opcodes(gt: str, pred: str) -> tuple[int, int, int, i
 
 
 def tokenize_thai_words(text: str) -> list[str]:
-    """Tokenize Thai and mixed-script text using PyThaiNLP's newmm engine with stdlib fallback."""
+    """Tokenize Thai and mixed-script text using PyThaiNLP's newmm engine."""
     if not text.strip():
         return []
 
-    try:
-        from pythainlp.tokenize import word_tokenize  # type: ignore
+    from pythainlp.tokenize import word_tokenize
 
-        tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
-        return [tok for tok in tokens if tok.strip()]
-    except ImportError:
-        return re.findall(r"[0-9]+(?:[.,][0-9]+)*|[A-Za-z]+|[\u0e00-\u0e7f]+|[^\s]", text)
+    tokens = word_tokenize(text, engine="newmm", keep_whitespace=False)
+    return [tok for tok in tokens if tok.strip()]
 
 
 def token_edit_distance(gt_tokens: list[str], pred_tokens: list[str]) -> int:

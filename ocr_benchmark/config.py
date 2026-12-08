@@ -324,11 +324,15 @@ def apply_hardware_profile(
     return out
 
 
+def normalize_instance_tag(instance_tag: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "-", instance_tag.strip()).strip("-")
+
+
 def apply_instance_tag(models: dict[str, OCRModelSpec], instance_tag: str | None) -> dict[str, OCRModelSpec]:
     """Namespace model names (`<model>@<tag>`) for cross-machine Leaderboard comparison."""
     if not instance_tag:
         return models
-    clean_tag = re.sub(r"[^A-Za-z0-9._-]", "-", instance_tag.strip()).strip("-")
+    clean_tag = normalize_instance_tag(instance_tag)
     if not clean_tag:
         return models
 

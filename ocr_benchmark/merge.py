@@ -34,17 +34,12 @@ def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> Path:
     return bundle_sub if bundle_sub.is_dir() else dest_resolved
 
 
-def _rebase_rel_diff_path(raw_path: str, target_run_dir: Path, slug: str, sub_folder: str) -> str:
+def _rebase_rel_diff_path(raw_path: str, artifact_dir: Path) -> str:
     if not raw_path:
         return ""
-    norm = str(raw_path).replace("\\", "/")
-    fname = norm.rsplit("/", 1)[-1]
-    if not fname:
-        return raw_path
-    cand = target_run_dir / "diff_images" / slug / sub_folder / fname
-    if cand.exists():
-        return str(cand)
-    return raw_path
+    filename = raw_path.replace("\\", "/").rsplit("/", 1)[-1]
+    candidate = artifact_dir / filename
+    return str(candidate) if candidate.is_file() else ""
 
 
 def export_run_bundle(
@@ -111,9 +106,10 @@ def export_run_bundle(
             if m_src.exists() and m_src.is_dir():
                 shutil.copytree(m_src, staging / "models" / slug, dirs_exist_ok=True)
                 exported_slugs.append(slug)
-            d_src = run_dir / "diff_images" / slug
-            if d_src.exists() and d_src.is_dir():
-                shutil.copytree(d_src, staging / "diff_images" / slug, dirs_exist_ok=True)
+            for artifact_root in ("diff_images", "diff_html"):
+                source = run_dir / artifact_root / slug
+                if source.is_dir():
+                    shutil.copytree(source, staging / artifact_root / slug, dirs_exist_ok=True)
 
         with tarfile.open(export_path, "w:gz") as tf:
             tf.add(staging, arcname="bundle")
@@ -127,6 +123,29 @@ def export_run_bundle(
     }
 
 
+def _validate_saved_references(run_dir: Path, manifest: dict[str, Any]) -> None:
+    """Check the references actually scored, including overrides on older workers."""
+    samples = {str(sample["doc_id"]): sample for sample in manifest.get("samples", [])}
+    if not samples:
+        raise ValueError(f"Empty sample manifest for '{run_dir}'.")
+    for predictions in run_dir.glob("models/*/predictions.jsonl"):
+        records = {}
+        for line in predictions.read_text(encoding="utf-8").splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("doc_id"):
+                records[str(record["doc_id"])] = record
+        for doc_id, record in records.items():
+            sample = samples.get(doc_id)
+            if sample is None or any(
+                str(record.get(key, sample.get(key)) or "") != str(sample.get(key) or "")
+                for key in ("ground_truth", "ground_truth_table")
+            ):
+                raise ValueError(f"Saved reference mismatch for '{doc_id}' in {predictions}.")
+
+
 def merge_runs(
     sources: list[Path],
     target_run_dir: Path,
@@ -137,7 +156,6 @@ def merge_runs(
     if not sources:
         raise ValueError("At least one source run directory or .tar.gz bundle is required for merge_runs.")
 
-    target_run_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp)
         resolved_dirs: list[Path] = []
@@ -161,6 +179,8 @@ def merge_runs(
         for sdir in resolved_dirs:
             mf = sdir / "sample_manifest_100.json"
             if not mf.exists():
+                if not allow_partial_manifest:
+                    raise ValueError(f"Missing sample manifest for '{sdir}'. Use --allow-partial-manifest to merge anyway.")
                 continue
             cand_manifest = json.loads(mf.read_text(encoding="utf-8"))
             cand_fp = compute_manifest_fingerprint(cand_manifest)
@@ -172,7 +192,10 @@ def merge_runs(
                     f"Manifest mismatch while merging '{sdir}': fingerprint {cand_fp} != {base_fp}. "
                     "Pass allow_partial_manifest=True (--allow-partial-manifest) to merge anyway."
                 )
+            if not allow_partial_manifest:
+                _validate_saved_references(sdir, cand_manifest)
 
+        target_run_dir.mkdir(parents=True, exist_ok=True)
         if base_manifest is None:
             base_manifest = {
                 "dataset_id": bench_config.dataset_id,
@@ -200,13 +223,11 @@ def merge_runs(
                     dst_m = target_run_dir / "models" / mdir.name
                     shutil.copytree(mdir, dst_m, dirs_exist_ok=True)
 
-            s_diffs = sdir / "diff_images"
-            if s_diffs.exists() and sdir.resolve() != target_run_dir.resolve():
-                for ddir in sorted(s_diffs.iterdir()):
-                    if not ddir.is_dir():
-                        continue
-                    dst_d = target_run_dir / "diff_images" / ddir.name
-                    shutil.copytree(ddir, dst_d, dirs_exist_ok=True)
+            if sdir.resolve() != target_run_dir.resolve():
+                for artifact_root in ("diff_images", "diff_html"):
+                    source = sdir / artifact_root
+                    if source.is_dir():
+                        shutil.copytree(source, target_run_dir / artifact_root, dirs_exist_ok=True)
 
             lb_file = sdir / "leaderboard.json"
             if lb_file.exists():
@@ -238,6 +259,12 @@ def merge_runs(
                 if not pred_file.exists():
                     continue
                 slug = mdir.name
+                image_root = target_run_dir / "diff_images" / slug
+                artifact_dirs = {
+                    "diff_image_path": image_root / "all_pages",
+                    "diff_html_path": target_run_dir / "diff_html" / slug,
+                    "annotated_image_path": image_root / "annotated_pages",
+                }
                 updated_lines: list[str] = []
                 for line in pred_file.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
@@ -246,9 +273,8 @@ def merge_runs(
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    rec["diff_image_path"] = _rebase_rel_diff_path(str(rec.get("diff_image_path", "")), target_run_dir, slug, "all_pages")
-                    rec["diff_html_path"] = _rebase_rel_diff_path(str(rec.get("diff_html_path", "")), target_run_dir, slug, "all_pages")
-                    rec["annotated_image_path"] = _rebase_rel_diff_path(str(rec.get("annotated_image_path", "")), target_run_dir, slug, "annotated_pages")
+                    for key, artifact_dir in artifact_dirs.items():
+                        rec[key] = _rebase_rel_diff_path(str(rec.get(key) or ""), artifact_dir)
                     updated_lines.append(json.dumps(rec, ensure_ascii=False))
                 pred_file.write_text("\n".join(updated_lines) + ("\n" if updated_lines else ""), encoding="utf-8")
 

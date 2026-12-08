@@ -18,9 +18,10 @@ from typing import Any, Callable
 
 from llm_benchmark.monitor import BottleneckDiagnosis, SystemMonitor, SystemSummary, diagnose_bottleneck, summarize_system_samples
 from ocr_benchmark.checkpoint import CheckpointManager, record_model_commit
-from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
+from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec, normalize_instance_tag
 from ocr_benchmark.dataset import (
     OCRSample,
+    compute_manifest_fingerprint,
     extract_ground_truth_table,
     load_gt_overrides,
     prepare_benchmark_dataset,
@@ -29,7 +30,7 @@ from ocr_benchmark.dataset import (
 from ocr_benchmark.engines import _extract_typhoon_text_and_boxes, create_ocr_engine
 from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
 from ocr_benchmark.lifecycle import DockerModelOrchestrator, pull_model_weights, purge_model_weights
-from ocr_benchmark.metrics import PageEvalMetrics, aggregate_model_metrics, evaluate_page, percentile_95
+from ocr_benchmark.metrics import ModelAggregateMetrics, PageEvalMetrics, aggregate_model_metrics, evaluate_page, percentile_95
 from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
 from ocr_benchmark.visualizer import populate_worst_k_images, render_page_diff_artifacts, sanitize_slug
 
@@ -517,28 +518,52 @@ async def run_ocr_suite(
         synthetic_fallback=synthetic,
         limit=limit,
     )
-    (run_dir / "sample_manifest_100.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    # Preserve previously completed models when resuming an existing run_id
-    lb_file = run_dir / "leaderboard.json"
+    manifest = {**manifest, "sample_size": len(samples), "samples": [asdict(sample) for sample in samples]}
+    manifest_path = run_dir / "sample_manifest_100.json"
+    leaderboard_path = run_dir / "leaderboard.json"
+    settings_path = run_dir / "run_settings.json"
     existing_results_by_name: dict[str, dict[str, Any]] = {}
-    if lb_file.exists():
-        try:
-            old_lb = json.loads(lb_file.read_text(encoding="utf-8"))
-            for item in old_lb.get("models", []):
-                existing_results_by_name[item["model"]["name"]] = item
-        except Exception:
-            pass
+    if leaderboard_path.exists():
+        saved = json.loads(leaderboard_path.read_text(encoding="utf-8"))
+        existing_results_by_name = {item["model"]["name"]: item for item in saved.get("models", [])}
+
+    settings = {"speed_mode": speed_mode, "backend": backend_override or "real"}
+    if speed_mode == "both":
+        limit_pages = throughput_pages if throughput_pages is not None else 20
+        settings["throughput_pages"] = max(1, min(len(samples), limit_pages))
+
+    prediction_paths = list(run_dir.glob("models/*/predictions.jsonl"))
+    if manifest_path.exists():
+        old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if compute_manifest_fingerprint(old_manifest) != compute_manifest_fingerprint(manifest):
+            raise ValueError(f"Run '{active_run_id}' uses a different sample manifest. Use a new --run-id.")
+    elif prediction_paths or existing_results_by_name:
+        raise ValueError(f"Run '{active_run_id}' has predictions without a sample manifest. Use a new --run-id.")
+
+    if settings_path.exists():
+        old_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        if old_settings != settings:
+            raise ValueError(f"Run '{active_run_id}' uses different benchmark settings. Use a new --run-id.")
+    else:
+        if existing_results_by_name and any(
+            item["metrics"].get("speed_mode", "configured") != speed_mode
+            for item in existing_results_by_name.values()
+        ):
+            raise ValueError(f"Run '{active_run_id}' uses a different speed mode. Use a new --run-id.")
+        if prediction_paths:
+            completed_slugs = {sanitize_slug(name) for name in existing_results_by_name}
+            if any(path.parent.name not in completed_slugs for path in prediction_paths):
+                raise ValueError(f"Run '{active_run_id}' has checkpoints with unknown benchmark settings. Use a new --run-id.")
+        settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     failed_models: dict[str, str] = {}
     for spec in models:
         if pause_event is not None and pause_event.is_set():
             break
         prev = existing_results_by_name.get(spec.name)
-        if prev and int(prev.get("metrics", {}).get("succeeded_pages", 0)) >= len(samples):
+        if prev and int(prev.get("metrics", {}).get("succeeded_pages", 0)) == len(samples):
             if on_progress is not None:
                 on_progress(
                     {
@@ -696,6 +721,27 @@ def _normalize_saved_typhoon_record(rec: dict[str, Any], model_name: str) -> Non
                     b["coord_mode"] = "norm_1000"
 
 
+def _aggregate_saved_predictions(
+    pages: list[PageEvalMetrics], previous: dict[str, Any],
+) -> ModelAggregateMetrics:
+    """Recompute scores while preserving the original speed measurements."""
+    throughput_fields = ("concurrency", "pages", "wall_s", "pages_per_sec",
+                         "pages_per_min", "pages_per_day", "latency_p95_ms")
+    return aggregate_model_metrics(
+        pages=pages,
+        total_inference_s=float(previous.get("total_inference_s")
+                                or max(1e-3, sum(page.latency_ms for page in pages) / 1000.0)),
+        pull_time_s=float(previous.get("pull_time_s", 0.0)),
+        load_ready_time_s=float(previous.get("load_ready_time_s", 0.0)),
+        model_disk_gb=float(previous.get("model_disk_gb", 0.0)),
+        purged_freed_gb=float(previous.get("purged_freed_gb", 0.0)),
+        weights_purged=bool(previous.get("weights_purged", False)),
+        speed_mode=previous.get("speed_mode", "configured"),
+        effective_concurrency=previous.get("effective_concurrency", 1),
+        throughput_stats={key: previous.get(f"throughput_{key}") for key in throughput_fields},
+    )
+
+
 def re_evaluate_run(
     bench_config: OCRBenchmarkConfig,
     run_id: str | None = None,
@@ -703,6 +749,7 @@ def re_evaluate_run(
     configured_models: dict[str, OCRModelSpec] | None = None,
     save_diffs: bool = True,
     on_progress: ProgressCallback | None = None,
+    instance_tag: str | None = None,
 ) -> dict[str, Any]:
     """Re-evaluate saved `predictions.jsonl` using Two-Track metrics and re-render annotated diffs."""
     output_root = Path(bench_config.output_dir)
@@ -713,10 +760,10 @@ def re_evaluate_run(
 
     manifest_path = run_dir / "sample_manifest_100.json"
     manifest: dict[str, Any] = {}
+    manifest_changed = False
     gt_table_by_doc: dict[str, str] = {}
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest_changed = False
         for s in manifest.get("samples", []):
             d_id = str(s.get("doc_id", ""))
             if d_id and d_id in gt_overrides:
@@ -731,8 +778,6 @@ def re_evaluate_run(
                     manifest_changed = True
             if s.get("doc_id") and s.get("ground_truth_table"):
                 gt_table_by_doc[str(s["doc_id"])] = str(s["ground_truth_table"])
-        if manifest_changed:
-            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     lb_path = run_dir / "leaderboard.json"
     existing_by_name: dict[str, dict[str, Any]] = {}
@@ -750,7 +795,10 @@ def re_evaluate_run(
     if not models_root.exists():
         raise FileNotFoundError(f"No models directory found in {run_dir}")
 
-    target_slugs = {sanitize_slug(n) for n in model_names} if model_names else None
+    target_names = set(model_names or ())
+    target_tag = normalize_instance_tag(instance_tag) if instance_tag else None
+    if instance_tag and not target_tag:
+        raise ValueError(f"Invalid instance tag: {instance_tag!r}")
     updated_models: list[str] = []
 
     for model_dir in sorted(models_root.iterdir(), key=lambda p: p.name):
@@ -792,15 +840,17 @@ def re_evaluate_run(
                     model_name = k
                     break
 
-        if target_slugs is not None and sanitize_slug(model_name) not in target_slugs and model_dir.name not in target_slugs:
-            continue
-
-        if configured_models and model_name in configured_models:
-            spec = configured_models[model_name]
-        elif old_payload and isinstance(old_payload.get("model"), dict):
+        if old_payload and isinstance(old_payload.get("model"), dict):
             spec = OCRModelSpec.from_dict(old_payload["model"])
+        elif configured_models and model_name in configured_models:
+            spec = configured_models[model_name]
         else:
             spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
+
+        if target_tag and target_tag != spec.instance_tag:
+            continue
+        if target_names and target_names.isdisjoint({spec.name, spec.base_model_name}):
+            continue
 
         total_pages = len(ordered_records)
         print(f"[Re-eval] Processing {spec.name} ({total_pages} pages)...", flush=True)
@@ -847,20 +897,7 @@ def re_evaluate_run(
             if idx % 20 == 0 or idx == total_pages:
                 print(f"[Re-eval]   {spec.name}: evaluated {idx}/{total_pages} pages", flush=True)
 
-        old_metrics = (old_payload or {}).get("metrics", {})
-        total_inf_s = float(
-            old_metrics.get("total_inference_s")
-            or max(1e-3, sum(p.latency_ms for p in re_eval_pages) / 1000.0)
-        )
-        agg = aggregate_model_metrics(
-            pages=re_eval_pages,
-            total_inference_s=total_inf_s,
-            pull_time_s=float(old_metrics.get("pull_time_s", 0.0)),
-            load_ready_time_s=float(old_metrics.get("load_ready_time_s", 0.0)),
-            model_disk_gb=float(old_metrics.get("model_disk_gb", 0.0)),
-            purged_freed_gb=float(old_metrics.get("purged_freed_gb", 0.0)),
-            weights_purged=bool(old_metrics.get("weights_purged", False)),
-        )
+        agg = _aggregate_saved_predictions(re_eval_pages, (old_payload or {}).get("metrics", {}))
 
         safe_model = sanitize_slug(spec.name)
         all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
@@ -935,6 +972,7 @@ def re_evaluate_run(
             commit_entry=commit_entry,
             diff_images_dir=all_pages_dir,
             worst_10_dir=worst_dir,
+            hardware=(old_payload or {}).get("hardware"),
         )
         updated_models.append(spec.name)
         if on_progress is not None:
@@ -948,6 +986,13 @@ def re_evaluate_run(
                     "metrics": asdict(agg),
                 }
             )
+
+    if not updated_models:
+        requested = ", ".join(sorted(target_names)) if target_names else "any model"
+        suffix = f" with instance tag {target_tag!r}" if target_tag else ""
+        raise ValueError(f"Run '{active_run_id}' has no saved predictions for {requested}{suffix}.")
+    if manifest_changed:
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if not manifest:
         sample_count = max((int(m["metrics"]["evaluated_pages"]) for m in existing_by_name.values()), default=0)
@@ -1103,20 +1148,7 @@ def _update_gt_in_single_run_dir(
                 spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
 
             all_pages_pm = [PageEvalMetrics.from_dict(r.get("metrics", {})) for r in ordered_records]
-            old_metrics = (old_payload or {}).get("metrics", {})
-            total_inf_s = float(
-                old_metrics.get("total_inference_s")
-                or max(1e-3, sum(p.latency_ms for p in all_pages_pm) / 1000.0)
-            )
-            agg = aggregate_model_metrics(
-                pages=all_pages_pm,
-                total_inference_s=total_inf_s,
-                pull_time_s=float(old_metrics.get("pull_time_s", 0.0)),
-                load_ready_time_s=float(old_metrics.get("load_ready_time_s", 0.0)),
-                model_disk_gb=float(old_metrics.get("model_disk_gb", 0.0)),
-                purged_freed_gb=float(old_metrics.get("purged_freed_gb", 0.0)),
-                weights_purged=bool(old_metrics.get("weights_purged", False)),
-            )
+            agg = _aggregate_saved_predictions(all_pages_pm, (old_payload or {}).get("metrics", {}))
 
             safe_model = sanitize_slug(spec.name)
             all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
@@ -1178,7 +1210,7 @@ def _update_gt_in_single_run_dir(
                     }
                 )
 
-            existing_by_name[spec.name] = build_model_result_payload(
+            result = build_model_result_payload(
                 spec=spec,
                 agg=agg,
                 sys_summary=sys_summary,
@@ -1186,7 +1218,14 @@ def _update_gt_in_single_run_dir(
                 commit_entry=commit_entry,
                 diff_images_dir=all_pages_dir,
                 worst_10_dir=worst_dir,
+                hardware=(old_payload or {}).get("hardware"),
             )
+            if len(all_pages_pm) > 1:
+                previous_metadata = (old_payload or {}).get("evaluation_metadata", {})
+                for key in ("pythainlp_version", "rapidfuzz_version"):
+                    if previous_metadata.get(key) != result["evaluation_metadata"][key]:
+                        result["evaluation_metadata"][key] = None
+            existing_by_name[spec.name] = result
             updated_models.append(spec.name)
 
     if updated_models and existing_by_name:
