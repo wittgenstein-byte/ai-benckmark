@@ -92,13 +92,7 @@ RUN set -eux; \
     elif ! /opt/ocr-venv/bin/python3 -c "import torch, torchvision; from torchvision.ops import nms" >/dev/null 2>&1; then \
       pip install --force-reinstall torch torchvision; \
     fi; \
-    python3 -c "import os, pathlib, bidi; \
-try: \
-    from bidi.algorithm import get_display; \
-except ImportError: \
-    p = pathlib.Path(bidi.__file__); \
-    if p.name == '__init__.py': \
-        (p.parent / 'algorithm.py').write_text('from bidi import get_display\n', encoding='utf-8')"; \
+    python3 -c 'import importlib.util, pathlib, bidi; p = pathlib.Path(bidi.__file__); (p.parent / "algorithm.py").write_text("from bidi import get_display\n", encoding="utf-8") if (p.name == "__init__.py" and importlib.util.find_spec("bidi.algorithm") is None) else None'; \
     chmod -R a+rX /opt/ocr-venv
 
 RUN python3 -c "import cv2, torch, torchvision, pytesseract, onnxruntime, docling, easyocr, paddleocr; from torchvision.ops import nms; from docling.document_converter import DocumentConverter; from paddleocr import PPStructureV3; print('Verified ocr-pipelines-spark imports OK! CUDA:', torch.cuda.is_available())"
