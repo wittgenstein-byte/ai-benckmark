@@ -313,6 +313,7 @@ def _install_vllm_resolve_hook() -> None:
                 "vllm.utils.import_utils",
                 "vllm.utils",
                 "vllm.v1.sample.ops.topk_topp_sampler",
+                "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
             } or fullname in self._busy:
                 return None
             self._busy.add(fullname)
@@ -341,6 +342,17 @@ def _install_vllm_resolve_hook() -> None:
                                             return False
                                     _safe_fi_supported._ocr_safe_wrapped = True
                                     module.flashinfer_sampler_supported = _safe_fi_supported
+                                return
+                            if _fname == "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn":
+                                orig_gdn_res = getattr(module, "_resolve_gdn_prefill_backend", None)
+                                if callable(orig_gdn_res) and not getattr(orig_gdn_res, "_ocr_safe_wrapped", False):
+                                    def _safe_gdn_resolve(*args, _fn=orig_gdn_res, **kwargs):
+                                        backend, active_backend = _fn(*args, **kwargs)
+                                        if active_backend == "flashinfer" and importlib.util.find_spec("flashinfer") is None:
+                                            return backend, "triton"
+                                        return backend, active_backend
+                                    _safe_gdn_resolve._ocr_safe_wrapped = True
+                                    module._resolve_gdn_prefill_backend = _safe_gdn_resolve
                                 return
                             orig_fn = getattr(module, "resolve_obj_by_qualname", None)
                             if callable(orig_fn) and not getattr(orig_fn, "_ocr_safe_wrapped", False):

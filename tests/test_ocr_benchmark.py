@@ -470,12 +470,17 @@ class TestSecurityHardening(unittest.TestCase):
             )
             (fake_site / "vllm" / "v1" / "attention" / "backends").mkdir(parents=True, exist_ok=True)
             (fake_site / "vllm" / "v1" / "sample" / "ops").mkdir(parents=True, exist_ok=True)
+            (fake_site / "vllm" / "model_executor" / "layers" / "mamba" / "gdn").mkdir(parents=True, exist_ok=True)
             for pkg_init in (
                 fake_site / "vllm" / "v1" / "__init__.py",
                 fake_site / "vllm" / "v1" / "attention" / "__init__.py",
                 fake_site / "vllm" / "v1" / "attention" / "backends" / "__init__.py",
                 fake_site / "vllm" / "v1" / "sample" / "__init__.py",
                 fake_site / "vllm" / "v1" / "sample" / "ops" / "__init__.py",
+                fake_site / "vllm" / "model_executor" / "__init__.py",
+                fake_site / "vllm" / "model_executor" / "layers" / "__init__.py",
+                fake_site / "vllm" / "model_executor" / "layers" / "mamba" / "__init__.py",
+                fake_site / "vllm" / "model_executor" / "layers" / "mamba" / "gdn" / "__init__.py",
             ):
                 pkg_init.write_text("", encoding="utf-8")
             (fake_site / "vllm" / "v1" / "attention" / "backends" / "flashinfer.py").write_text(
@@ -489,6 +494,11 @@ class TestSecurityHardening(unittest.TestCase):
                 "    return FlashInferBackend is not None\n",
                 encoding="utf-8",
             )
+            (fake_site / "vllm" / "model_executor" / "layers" / "mamba" / "gdn" / "qwen_gdn_linear_attn.py").write_text(
+                "def _resolve_gdn_prefill_backend(vllm_config):\n"
+                "    return 'flashinfer', 'flashinfer'\n",
+                encoding="utf-8",
+            )
 
             probe_env = dict(os.environ)
             probe_env["PYTHONPATH"] = f"{cache_dir / 'pyshim'}{os.pathsep}{fake_site}"
@@ -496,6 +506,7 @@ class TestSecurityHardening(unittest.TestCase):
                 "import importlib.metadata as md, importlib.util as iu, json; "
                 "from vllm.utils.import_utils import resolve_obj_by_qualname; "
                 "from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported; "
+                "from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import _resolve_gdn_prefill_backend; "
                 "assert iu.find_spec('flash_attn') is None; "
                 "assert iu.find_spec('json') is not None; "
                 "pkg_missing = False\n"
@@ -510,6 +521,7 @@ class TestSecurityHardening(unittest.TestCase):
                 "assert cls.supports_compute_capability((12, 1)) is False; "
                 "assert bool(cls.validate_configuration()); "
                 "assert flashinfer_sampler_supported() is False; "
+                "assert _resolve_gdn_prefill_backend(None) == ('flashinfer', 'triton'); "
                 "print('SHIM_OK')"
             )
             shim_proc = __import__("subprocess").run(
