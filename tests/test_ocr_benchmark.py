@@ -446,7 +446,7 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertEqual(orch._fallback_attention_backend, "TRITON_ATTN")
             self.assertTrue((cache_dir / "pyshim" / "sitecustomize.py").exists())
 
-            # Verify sitecustomize.py masks ABI-broken flash_attn (.so load failure) in an isolated interpreter
+            # Verify sitecustomize.py masks ABI-broken flash_attn AND wraps vllm resolve_obj_by_qualname
             fake_site = Path(tmp) / "fake_site"
             (fake_site / "flash_attn").mkdir(parents=True, exist_ok=True)
             (fake_site / "flash_attn" / "__init__.py").write_text("raise RuntimeError('should be masked')\n", encoding="utf-8")
@@ -455,10 +455,35 @@ class TestSecurityHardening(unittest.TestCase):
             dist_info.mkdir(parents=True, exist_ok=True)
             (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: flash-attn\nVersion: 2.7.0\n", encoding="utf-8")
 
+            # Simulated vllm.utils.import_utils + vllm.v1.attention.backends.flashinfer (with uninstalled flashinfer)
+            (fake_site / "vllm" / "utils").mkdir(parents=True, exist_ok=True)
+            (fake_site / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_site / "vllm" / "utils" / "__init__.py").write_text("", encoding="utf-8")
+            (fake_site / "vllm" / "utils" / "import_utils.py").write_text(
+                "import importlib\n"
+                "def resolve_obj_by_qualname(qualname: str):\n"
+                "    mod_name, attr_name = qualname.rsplit('.', 1)\n"
+                "    return getattr(importlib.import_module(mod_name), attr_name)\n",
+                encoding="utf-8",
+            )
+            (fake_site / "vllm" / "v1" / "attention" / "backends").mkdir(parents=True, exist_ok=True)
+            for pkg_init in (
+                fake_site / "vllm" / "v1" / "__init__.py",
+                fake_site / "vllm" / "v1" / "attention" / "__init__.py",
+                fake_site / "vllm" / "v1" / "attention" / "backends" / "__init__.py",
+            ):
+                pkg_init.write_text("", encoding="utf-8")
+            (fake_site / "vllm" / "v1" / "attention" / "backends" / "flashinfer.py").write_text(
+                "from flashinfer import BatchDecodeWithPagedKVCacheWrapper\n"
+                "class FlashInferBackend: pass\n",
+                encoding="utf-8",
+            )
+
             probe_env = dict(os.environ)
             probe_env["PYTHONPATH"] = f"{cache_dir / 'pyshim'}{os.pathsep}{fake_site}"
             probe_code = (
                 "import importlib.metadata as md, importlib.util as iu, json; "
+                "from vllm.utils.import_utils import resolve_obj_by_qualname; "
                 "assert iu.find_spec('flash_attn') is None; "
                 "assert iu.find_spec('json') is not None; "
                 "pkg_missing = False\n"
@@ -469,6 +494,9 @@ class TestSecurityHardening(unittest.TestCase):
                 "try:\n    import flash_attn\n"
                 "except ModuleNotFoundError:\n    imp_missing = True\n"
                 "assert imp_missing; "
+                "cls = resolve_obj_by_qualname('vllm.v1.attention.backends.flashinfer.FlashInferBackend'); "
+                "assert cls.supports_compute_capability((12, 1)) is False; "
+                "assert bool(cls.validate_configuration()); "
                 "print('SHIM_OK')"
             )
             shim_proc = __import__("subprocess").run(

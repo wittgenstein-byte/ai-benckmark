@@ -291,6 +291,7 @@ def _has_explicit_attention_backend(args: list[str]) -> bool:
 _VLLM_ABI_SHIM_SOURCE = """\"\"\"Auto-generated sitecustomize guard for vLLM containers with ABI-broken optional CUDA extensions.\"\"\"
 
 import ctypes
+import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.metadata
@@ -300,7 +301,109 @@ import pathlib
 import sys
 
 
+def _install_vllm_resolve_hook() -> None:
+    \"\"\"Wrap vllm.utils.import_utils.resolve_obj_by_qualname so missing attention backends return an unavailable stub.\"\"\"
+
+    class _VllmImportUtilsHookFinder(importlib.abc.MetaPathFinder):
+        def __init__(self) -> None:
+            self._busy: set[str] = set()
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname not in {"vllm.utils.import_utils", "vllm.utils"} or fullname in self._busy:
+                return None
+            self._busy.add(fullname)
+            try:
+                for finder in list(sys.meta_path):
+                    if finder is self:
+                        continue
+                    try:
+                        spec = finder.find_spec(fullname, path, target)
+                    except Exception:
+                        continue
+                    if spec is not None and spec.loader is not None:
+                        orig_exec = spec.loader.exec_module
+
+                        def _wrapped_exec(module, _orig=orig_exec):
+                            _orig(module)
+                            orig_fn = getattr(module, "resolve_obj_by_qualname", None)
+                            if callable(orig_fn) and not getattr(orig_fn, "_ocr_safe_wrapped", False):
+                                def _safe_resolve(qualname, _fn=orig_fn):
+                                    try:
+                                        return _fn(qualname)
+                                    except (ImportError, PermissionError, OSError) as exc:
+                                        if ".attention.backends." not in str(qualname):
+                                            raise
+                                        base_cls = object
+                                        for base_mod in (
+                                            "vllm.v1.attention.backends.abstract",
+                                            "vllm.attention.backends.abstract",
+                                        ):
+                                            try:
+                                                ab_mod = importlib.import_module(base_mod)
+                                                ab_cls = getattr(ab_mod, "AttentionBackend", None)
+                                                if ab_cls is not None:
+                                                    base_cls = ab_cls
+                                                    break
+                                            except Exception:
+                                                continue
+                                        reason = f"{qualname} unavailable: {exc}"
+
+                                        class _UnavailableAttentionBackend(base_cls):
+                                            accept_output_buffer = False
+
+                                            @staticmethod
+                                            def get_name() -> str:
+                                                return "UNAVAILABLE"
+
+                                            @classmethod
+                                            def supports_compute_capability(cls, capability) -> bool:
+                                                return False
+
+                                            @classmethod
+                                            def supports_attn_type(cls, attn_type) -> bool:
+                                                return False
+
+                                            @classmethod
+                                            def validate_configuration(cls, *args, **kwargs):
+                                                return [reason]
+
+                                            @staticmethod
+                                            def get_supported_dtypes():
+                                                return []
+
+                                            @staticmethod
+                                            def get_supported_head_sizes():
+                                                return []
+
+                                            @staticmethod
+                                            def get_impl_cls():
+                                                raise NotImplementedError(reason)
+
+                                            @staticmethod
+                                            def get_metadata_cls():
+                                                raise NotImplementedError(reason)
+
+                                            @staticmethod
+                                            def get_kv_cache_shape(*args, **kwargs):
+                                                raise NotImplementedError(reason)
+
+                                        return _UnavailableAttentionBackend
+
+                                _safe_resolve._ocr_safe_wrapped = True
+                                module.resolve_obj_by_qualname = _safe_resolve
+
+                        spec.loader.exec_module = _wrapped_exec
+                        return spec
+            finally:
+                self._busy.discard(fullname)
+            return None
+
+    sys.meta_path.insert(0, _VllmImportUtilsHookFinder())
+
+
 def _init_vllm_abi_guard() -> None:
+    _install_vllm_resolve_hook()
+
     try:
         import torch  # noqa: F401 - loads libc10/libtorch symbols without initializing CUDA
     except Exception:
@@ -331,26 +434,11 @@ def _init_vllm_abi_guard() -> None:
                     return True
         return False
 
-    def _is_dir_unwritable(pkg_name: str) -> bool:
-        spec = importlib.machinery.PathFinder.find_spec(pkg_name)
-        if spec is None:
-            return False
-        for loc in spec.submodule_search_locations or ():
-            loc_path = pathlib.Path(loc)
-            if loc_path.exists() and not os.access(str(loc_path), os.W_OK):
-                return True
-        return False
-
     blocked: set[str] = set()
     if _has_broken_so(("flash_attn", "flash_attn_2_cuda")):
         blocked.update({"flash_attn", "flash_attn_2_cuda"})
 
-    attn_env = os.environ.get("VLLM_ATTENTION_BACKEND", "").strip().upper()
-    if (
-        _has_broken_so(("flashinfer", "flashinfer_cubin"))
-        or _is_dir_unwritable("flashinfer_cubin")
-        or attn_env in {"TRITON_ATTN", "FLASH_ATTN"}
-    ):
+    if _has_broken_so(("flashinfer", "flashinfer_cubin")):
         blocked.update({"flashinfer", "flashinfer_cubin"})
 
     if not blocked:
@@ -504,7 +592,7 @@ class DockerModelOrchestrator:
         if _has_explicit_attention_backend(effective_args):
             attempt_backends: list[str | None] = [None]
         elif env_attn:
-            attempt_backends = [env_attn]
+            attempt_backends = [env_attn] + [b for b in (None, "TRITON_ATTN", "FLASH_ATTN") if b != env_attn]
         elif self._fallback_attention_backend:
             attempt_backends = [self._fallback_attention_backend] + [
                 b for b in ("TRITON_ATTN", "FLASH_ATTN") if b != self._fallback_attention_backend
@@ -569,7 +657,7 @@ class DockerModelOrchestrator:
                 "-e",
                 "HF_HOME=/models/hf",
             ])
-            effective_env_attn = attn_backend or env_attn
+            effective_env_attn = attn_backend if attn_backend is not None else (env_attn if _has_explicit_attention_backend(effective_args) else "")
             if effective_env_attn:
                 cmd.extend(["-e", f"VLLM_ATTENTION_BACKEND={effective_env_attn}"])
             if api_key and api_key.upper() != "EMPTY":
