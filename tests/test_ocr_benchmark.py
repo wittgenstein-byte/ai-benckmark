@@ -441,6 +441,7 @@ class TestSecurityHardening(unittest.TestCase):
             second_cmd = run_cmds[1]
             self.assertIn("FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer", second_cmd)
             self.assertIn("VLLM_USE_FLASHINFER_SAMPLER=0", second_cmd)
+            self.assertIn("VLLM_GDN_PREFILL_BACKEND=triton", second_cmd)
             self.assertIn("PYTHONPATH=/models/pyshim", second_cmd)
             self.assertIn("VLLM_ATTENTION_BACKEND=TRITON_ATTN", second_cmd)
             self.assertIn("--attention-backend TRITON_ATTN", second_cmd[-1])

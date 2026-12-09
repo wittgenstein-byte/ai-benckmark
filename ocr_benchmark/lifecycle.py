@@ -672,6 +672,8 @@ class DockerModelOrchestrator:
                 "-e",
                 f"VLLM_USE_FLASHINFER_SAMPLER={os.environ.get('VLLM_USE_FLASHINFER_SAMPLER', '0')}",
                 "-e",
+                f"VLLM_GDN_PREFILL_BACKEND={os.environ.get('VLLM_GDN_PREFILL_BACKEND', 'triton')}",
+                "-e",
                 "PYTHONPATH=/models/pyshim",
                 "-e",
                 "HF_HOME=/models/hf",
