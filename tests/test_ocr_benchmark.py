@@ -440,6 +440,7 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertEqual(len(run_cmds), 2)
             second_cmd = run_cmds[1]
             self.assertIn("FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer", second_cmd)
+            self.assertIn("VLLM_USE_FLASHINFER_SAMPLER=0", second_cmd)
             self.assertIn("PYTHONPATH=/models/pyshim", second_cmd)
             self.assertIn("VLLM_ATTENTION_BACKEND=TRITON_ATTN", second_cmd)
             self.assertIn("--attention-backend TRITON_ATTN", second_cmd[-1])
@@ -455,7 +456,7 @@ class TestSecurityHardening(unittest.TestCase):
             dist_info.mkdir(parents=True, exist_ok=True)
             (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: flash-attn\nVersion: 2.7.0\n", encoding="utf-8")
 
-            # Simulated vllm.utils.import_utils + vllm.v1.attention.backends.flashinfer (with uninstalled flashinfer)
+            # Simulated vllm.utils.import_utils + vllm.v1.attention.backends.flashinfer + topk_topp_sampler
             (fake_site / "vllm" / "utils").mkdir(parents=True, exist_ok=True)
             (fake_site / "vllm" / "__init__.py").write_text("", encoding="utf-8")
             (fake_site / "vllm" / "utils" / "__init__.py").write_text("", encoding="utf-8")
@@ -467,15 +468,24 @@ class TestSecurityHardening(unittest.TestCase):
                 encoding="utf-8",
             )
             (fake_site / "vllm" / "v1" / "attention" / "backends").mkdir(parents=True, exist_ok=True)
+            (fake_site / "vllm" / "v1" / "sample" / "ops").mkdir(parents=True, exist_ok=True)
             for pkg_init in (
                 fake_site / "vllm" / "v1" / "__init__.py",
                 fake_site / "vllm" / "v1" / "attention" / "__init__.py",
                 fake_site / "vllm" / "v1" / "attention" / "backends" / "__init__.py",
+                fake_site / "vllm" / "v1" / "sample" / "__init__.py",
+                fake_site / "vllm" / "v1" / "sample" / "ops" / "__init__.py",
             ):
                 pkg_init.write_text("", encoding="utf-8")
             (fake_site / "vllm" / "v1" / "attention" / "backends" / "flashinfer.py").write_text(
                 "from flashinfer import BatchDecodeWithPagedKVCacheWrapper\n"
                 "class FlashInferBackend: pass\n",
+                encoding="utf-8",
+            )
+            (fake_site / "vllm" / "v1" / "sample" / "ops" / "topk_topp_sampler.py").write_text(
+                "def flashinfer_sampler_supported() -> bool:\n"
+                "    from vllm.v1.attention.backends.flashinfer import FlashInferBackend\n"
+                "    return FlashInferBackend is not None\n",
                 encoding="utf-8",
             )
 
@@ -484,6 +494,7 @@ class TestSecurityHardening(unittest.TestCase):
             probe_code = (
                 "import importlib.metadata as md, importlib.util as iu, json; "
                 "from vllm.utils.import_utils import resolve_obj_by_qualname; "
+                "from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported; "
                 "assert iu.find_spec('flash_attn') is None; "
                 "assert iu.find_spec('json') is not None; "
                 "pkg_missing = False\n"
@@ -497,6 +508,7 @@ class TestSecurityHardening(unittest.TestCase):
                 "cls = resolve_obj_by_qualname('vllm.v1.attention.backends.flashinfer.FlashInferBackend'); "
                 "assert cls.supports_compute_capability((12, 1)) is False; "
                 "assert bool(cls.validate_configuration()); "
+                "assert flashinfer_sampler_supported() is False; "
                 "print('SHIM_OK')"
             )
             shim_proc = __import__("subprocess").run(

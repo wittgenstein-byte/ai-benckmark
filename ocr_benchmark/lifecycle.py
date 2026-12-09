@@ -309,7 +309,11 @@ def _install_vllm_resolve_hook() -> None:
             self._busy: set[str] = set()
 
         def find_spec(self, fullname, path=None, target=None):
-            if fullname not in {"vllm.utils.import_utils", "vllm.utils"} or fullname in self._busy:
+            if fullname not in {
+                "vllm.utils.import_utils",
+                "vllm.utils",
+                "vllm.v1.sample.ops.topk_topp_sampler",
+            } or fullname in self._busy:
                 return None
             self._busy.add(fullname)
             try:
@@ -323,8 +327,21 @@ def _install_vllm_resolve_hook() -> None:
                     if spec is not None and spec.loader is not None:
                         orig_exec = spec.loader.exec_module
 
-                        def _wrapped_exec(module, _orig=orig_exec):
+                        def _wrapped_exec(module, _orig=orig_exec, _fname=fullname):
                             _orig(module)
+                            if _fname == "vllm.v1.sample.ops.topk_topp_sampler":
+                                orig_fi_supp = getattr(module, "flashinfer_sampler_supported", None)
+                                if callable(orig_fi_supp) and not getattr(orig_fi_supp, "_ocr_safe_wrapped", False):
+                                    def _safe_fi_supported(*args, _fn=orig_fi_supp, **kwargs):
+                                        try:
+                                            if importlib.util.find_spec("flashinfer") is None:
+                                                return False
+                                            return _fn(*args, **kwargs)
+                                        except (ImportError, PermissionError, OSError):
+                                            return False
+                                    _safe_fi_supported._ocr_safe_wrapped = True
+                                    module.flashinfer_sampler_supported = _safe_fi_supported
+                                return
                             orig_fn = getattr(module, "resolve_obj_by_qualname", None)
                             if callable(orig_fn) and not getattr(orig_fn, "_ocr_safe_wrapped", False):
                                 def _safe_resolve(qualname, _fn=orig_fn):
@@ -652,6 +669,8 @@ class DockerModelOrchestrator:
                 "FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer",
                 "-e",
                 "FLASHINFER_CACHE_DIR=/tmp/flashinfer_cache",
+                "-e",
+                f"VLLM_USE_FLASHINFER_SAMPLER={os.environ.get('VLLM_USE_FLASHINFER_SAMPLER', '0')}",
                 "-e",
                 "PYTHONPATH=/models/pyshim",
                 "-e",
