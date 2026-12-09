@@ -584,9 +584,17 @@ class DockerModelOrchestrator:
         self,
         spec: OCRModelSpec,
         cache_dir: Path,
-        ready_timeout_s: float = 600.0,
+        ready_timeout_s: float | None = None,
     ) -> float:
         """Launch ephemeral vLLM container mounted on `cache_dir` and wait until healthy."""
+        if ready_timeout_s is None:
+            raw_timeout = spec.engine_options.get("ready_timeout_s") or os.environ.get("VLLM_READY_TIMEOUT_S")
+            try:
+                effective_ready_timeout_s = float(raw_timeout) if raw_timeout is not None else 1200.0
+            except (TypeError, ValueError):
+                effective_ready_timeout_s = 1200.0
+        else:
+            effective_ready_timeout_s = float(ready_timeout_s)
         self.stop_container()
         parsed = urlparse(spec.base_url)
         host_port = parsed.port or 8000
@@ -717,7 +725,7 @@ class DockerModelOrchestrator:
             if proc.returncode != 0:
                 raise RuntimeError(f"Failed to start vLLM container for {spec.name}: {proc.stderr.strip()}")
 
-            deadline = start_t + ready_timeout_s
+            deadline = start_t + effective_ready_timeout_s
             retry_next_backend = False
             while time.perf_counter() < deadline:
                 try:
@@ -768,7 +776,7 @@ class DockerModelOrchestrator:
             logs = self.get_container_logs(250)
             self.stop_container()
             raise TimeoutError(
-                f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s\n{logs[-6000:]}"
+                f"vLLM container for '{spec.name}' did not become ready within {effective_ready_timeout_s}s\n{logs[-6000:]}"
             )
 
         raise RuntimeError(
