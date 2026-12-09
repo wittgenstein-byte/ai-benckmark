@@ -280,6 +280,134 @@ def _clamp_vllm_args_to_available_memory(
     return out
 
 
+def _has_explicit_attention_backend(args: list[str]) -> bool:
+    """Return True when serve args already specify an explicit attention backend flag."""
+    for tok in args:
+        if tok == "--attention-backend" or tok.startswith("--attention-backend=") or tok.startswith("--attention-config"):
+            return True
+    return False
+
+
+_VLLM_ABI_SHIM_SOURCE = """\"\"\"Auto-generated sitecustomize guard for vLLM containers with ABI-broken optional CUDA extensions.\"\"\"
+
+import ctypes
+import importlib.abc
+import importlib.machinery
+import importlib.metadata
+import importlib.util
+import os
+import pathlib
+import sys
+
+
+def _init_vllm_abi_guard() -> None:
+    try:
+        import torch  # noqa: F401 - loads libc10/libtorch symbols without initializing CUDA
+    except Exception:
+        pass
+
+    rtld_now = getattr(os, "RTLD_NOW", getattr(ctypes, "RTLD_LOCAL", 0))
+
+    def _collect_so_paths(pkg_name: str) -> list[str]:
+        spec = importlib.machinery.PathFinder.find_spec(pkg_name)
+        if spec is None:
+            return []
+        paths: list[str] = []
+        if spec.origin and spec.origin.endswith(".so"):
+            paths.append(spec.origin)
+        for loc in spec.submodule_search_locations or ():
+            loc_path = pathlib.Path(loc)
+            if loc_path.exists():
+                for p in sorted(loc_path.rglob("*.so")):
+                    paths.append(str(p))
+        return paths
+
+    def _has_broken_so(pkg_names: tuple[str, ...]) -> bool:
+        for name in pkg_names:
+            for so_path in _collect_so_paths(name):
+                try:
+                    ctypes.CDLL(so_path, mode=rtld_now)
+                except OSError:
+                    return True
+        return False
+
+    def _is_dir_unwritable(pkg_name: str) -> bool:
+        spec = importlib.machinery.PathFinder.find_spec(pkg_name)
+        if spec is None:
+            return False
+        for loc in spec.submodule_search_locations or ():
+            loc_path = pathlib.Path(loc)
+            if loc_path.exists() and not os.access(str(loc_path), os.W_OK):
+                return True
+        return False
+
+    blocked: set[str] = set()
+    if _has_broken_so(("flash_attn", "flash_attn_2_cuda")):
+        blocked.update({"flash_attn", "flash_attn_2_cuda"})
+
+    attn_env = os.environ.get("VLLM_ATTENTION_BACKEND", "").strip().upper()
+    if (
+        _has_broken_so(("flashinfer", "flashinfer_cubin"))
+        or _is_dir_unwritable("flashinfer_cubin")
+        or attn_env in {"TRITON_ATTN", "FLASH_ATTN"}
+    ):
+        blocked.update({"flashinfer", "flashinfer_cubin"})
+
+    if not blocked:
+        return
+
+    for mod_name in list(sys.modules):
+        if mod_name.split(".", 1)[0] in blocked:
+            sys.modules.pop(mod_name, None)
+
+    class _BlockedABIExtensionFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname.split(".", 1)[0] in blocked:
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            return None
+
+    sys.meta_path.insert(0, _BlockedABIExtensionFinder())
+
+    orig_find_spec = importlib.util.find_spec
+
+    def _guarded_find_spec(name, package=None):
+        top = name.lstrip(".").split(".", 1)[0]
+        if top in blocked:
+            return None
+        return orig_find_spec(name, package=package)
+
+    importlib.util.find_spec = _guarded_find_spec
+
+    blocked_dists: set[str] = set()
+    if "flash_attn" in blocked:
+        blocked_dists.update({"flash-attn", "flash-attn-2"})
+    if "flashinfer" in blocked:
+        blocked_dists.update({"flashinfer", "flashinfer-python", "flashinfer-cubin"})
+
+    orig_distribution = importlib.metadata.distribution
+
+    def _guarded_distribution(distribution_name):
+        norm = str(distribution_name).strip().lower().replace("_", "-")
+        if norm in blocked_dists:
+            raise importlib.metadata.PackageNotFoundError(distribution_name)
+        return orig_distribution(distribution_name)
+
+    importlib.metadata.distribution = _guarded_distribution
+
+
+_init_vllm_abi_guard()
+"""
+
+
+def _write_vllm_abi_shim(cache_dir: Path) -> Path:
+    """Write `sitecustomize.py` into `cache_dir/pyshim` to mask ABI-broken optional extensions."""
+    shim_dir = cache_dir / "pyshim"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim_file = shim_dir / "sitecustomize.py"
+    shim_file.write_text(_VLLM_ABI_SHIM_SOURCE, encoding="utf-8")
+    return shim_file
+
+
 class DockerModelOrchestrator:
     """Start/stop ephemeral vLLM Docker containers on DGX Spark to release 100% Unified Memory."""
 
@@ -292,6 +420,7 @@ class DockerModelOrchestrator:
         self.container_name = container_name
         self.vllm_image = vllm_image or os.environ.get("VLLM_DOCKER_IMAGE", "ocr-vllm-spark:latest")
         self.hf_token = hf_token or os.environ.get("HF_TOKEN", "")
+        self._fallback_attention_backend: str | None = None
 
     def stop_container(self) -> None:
         if not shutil.which("docker"):
@@ -369,99 +498,160 @@ class DockerModelOrchestrator:
                 pass
 
         effective_args = _clamp_vllm_args_to_available_memory(list(spec.vllm_serve_args))
+        _write_vllm_abi_shim(cache_dir)
 
-        cmd = [
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            self.container_name,
-            "--gpus",
-            "all",
-            "--ipc=host",
-            "--security-opt",
-            "no-new-privileges:true",
-        ]
-        if hasattr(os, "getuid") and hasattr(os, "getgid"):
-            cmd.extend(["-u", f"{os.getuid()}:{os.getgid()}"])
-        if docker_network:
-            cmd.extend(["--network", docker_network])
-            spec.base_url = f"http://{self.container_name}:8000/v1"
-            health_url = f"http://{self.container_name}:8000/v1/models"
+        env_attn = os.environ.get("VLLM_ATTENTION_BACKEND", "").strip()
+        if _has_explicit_attention_backend(effective_args):
+            attempt_backends: list[str | None] = [None]
+        elif env_attn:
+            attempt_backends = [env_attn]
+        elif self._fallback_attention_backend:
+            attempt_backends = [self._fallback_attention_backend] + [
+                b for b in ("TRITON_ATTN", "FLASH_ATTN") if b != self._fallback_attention_backend
+            ]
         else:
-            cmd.extend(["-p", f"127.0.0.1:{host_port}:8000"])
-            health_url = f"http://127.0.0.1:{host_port}/v1/models"
+            attempt_backends = [None, "TRITON_ATTN", "FLASH_ATTN"]
 
-        cmd.extend([
-            "-v",
-            f"{mount_cache_src}:/models",
-            "-e",
-            "HOME=/tmp",
-            "-e",
-            "USER=ocr",
-            "-e",
-            "LOGNAME=ocr",
-            "-e",
-            "PYTHONUSERBASE=/tmp/pyuser",
-            "-e",
-            "XDG_CACHE_HOME=/tmp/.cache",
-            "-e",
-            "TRITON_CACHE_DIR=/tmp/triton",
-            "-e",
-            "VLLM_CACHE_ROOT=/tmp/vllm",
-            "-e",
-            "TORCHINDUCTOR_CACHE_DIR=/tmp/inductor",
-            "-e",
-            "HF_HOME=/models/hf",
-        ])
-        if api_key and api_key.upper() != "EMPTY":
-            cmd.extend(["-e", f"VLLM_API_KEY={api_key}"])
-        if self.hf_token:
-            cmd.extend(["-e", f"HF_TOKEN={self.hf_token}"])
+        last_logs = ""
+        for attempt_idx, attn_backend in enumerate(attempt_backends):
+            self.stop_container()
+            attempt_args = list(effective_args)
+            if attn_backend:
+                attempt_args.extend(["--attention-backend", attn_backend])
 
-        if spec.engine_type == "openthai_md":
-            args_str = " ".join(shlex.quote(a) for a in effective_args)
-            inner_cmd = (
-                "if ! pip install --user --no-deps --no-build-isolation /models/model >/tmp/openthai_patch.log 2>&1; then "
-                "pip install --user --no-deps /models/model >>/tmp/openthai_patch.log 2>&1 || cat /tmp/openthai_patch.log >&2; "
-                "fi; "
-                "USER_SITE=$(python3 -c 'import site; print(site.getusersitepackages())' 2>/dev/null || echo /tmp/pyuser/lib/python3.12/site-packages); "
-                "export PYTHONPATH=/models/model:${USER_SITE}:${PYTHONPATH:-}; "
-                f"exec vllm serve {shlex.quote(serve_target)} {args_str}"
+            cmd = [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                self.container_name,
+                "--gpus",
+                "all",
+                "--ipc=host",
+                "--security-opt",
+                "no-new-privileges:true",
+            ]
+            if hasattr(os, "getuid") and hasattr(os, "getgid"):
+                cmd.extend(["-u", f"{os.getuid()}:{os.getgid()}"])
+            if docker_network:
+                cmd.extend(["--network", docker_network])
+                spec.base_url = f"http://{self.container_name}:8000/v1"
+                health_url = f"http://{self.container_name}:8000/v1/models"
+            else:
+                cmd.extend(["-p", f"127.0.0.1:{host_port}:8000"])
+                health_url = f"http://127.0.0.1:{host_port}/v1/models"
+
+            cmd.extend([
+                "-v",
+                f"{mount_cache_src}:/models",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "USER=ocr",
+                "-e",
+                "LOGNAME=ocr",
+                "-e",
+                "PYTHONUSERBASE=/tmp/pyuser",
+                "-e",
+                "XDG_CACHE_HOME=/tmp/.cache",
+                "-e",
+                "TRITON_CACHE_DIR=/tmp/triton",
+                "-e",
+                "VLLM_CACHE_ROOT=/tmp/vllm",
+                "-e",
+                "TORCHINDUCTOR_CACHE_DIR=/tmp/inductor",
+                "-e",
+                "FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer",
+                "-e",
+                "FLASHINFER_CACHE_DIR=/tmp/flashinfer_cache",
+                "-e",
+                "PYTHONPATH=/models/pyshim",
+                "-e",
+                "HF_HOME=/models/hf",
+            ])
+            effective_env_attn = attn_backend or env_attn
+            if effective_env_attn:
+                cmd.extend(["-e", f"VLLM_ATTENTION_BACKEND={effective_env_attn}"])
+            if api_key and api_key.upper() != "EMPTY":
+                cmd.extend(["-e", f"VLLM_API_KEY={api_key}"])
+            if self.hf_token:
+                cmd.extend(["-e", f"HF_TOKEN={self.hf_token}"])
+
+            if spec.engine_type == "openthai_md":
+                args_str = " ".join(shlex.quote(a) for a in attempt_args)
+                inner_cmd = (
+                    "if ! pip install --user --no-deps --no-build-isolation /models/model >/tmp/openthai_patch.log 2>&1; then "
+                    "pip install --user --no-deps /models/model >>/tmp/openthai_patch.log 2>&1 || cat /tmp/openthai_patch.log >&2; "
+                    "fi; "
+                    "USER_SITE=$(python3 -c 'import site; print(site.getusersitepackages())' 2>/dev/null || echo /tmp/pyuser/lib/python3.12/site-packages); "
+                    "export PYTHONPATH=/models/pyshim:/models/model:${USER_SITE}:${PYTHONPATH:-}; "
+                    f"exec vllm serve {shlex.quote(serve_target)} {args_str}"
+                )
+                cmd.extend([self.vllm_image, "bash", "-lc", inner_cmd])
+            else:
+                cmd.extend([self.vllm_image, "vllm", "serve", serve_target, *attempt_args])
+
+            start_t = time.perf_counter()
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to start vLLM container for {spec.name}: {proc.stderr.strip()}")
+
+            deadline = start_t + ready_timeout_s
+            retry_next_backend = False
+            while time.perf_counter() < deadline:
+                try:
+                    req = urllib.request.Request(
+                        health_url,
+                        headers={"Authorization": f"Bearer {spec.api_key}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        if resp.status == 200:
+                            if attn_backend and not env_attn:
+                                self._fallback_attention_backend = attn_backend
+                            return time.perf_counter() - start_t
+                except Exception:
+                    pass
+                if self.is_container_running() is False:
+                    logs = self.get_container_logs(250)
+                    last_logs = logs
+                    self.stop_container()
+                    if (
+                        attempt_idx + 1 < len(attempt_backends)
+                        and any(
+                            tok in logs.lower()
+                            for tok in (
+                                "flashinfer",
+                                "attention",
+                                "triton_attn",
+                                "flash_attn",
+                                "notimplementederror",
+                                "undefined symbol",
+                            )
+                        )
+                    ):
+                        next_backend = attempt_backends[attempt_idx + 1]
+                        print(
+                            f"[vLLM] Startup failed with attention backend '{attn_backend or 'auto'}' for '{spec.name}'; "
+                            f"retrying with --attention-backend {next_backend}..."
+                        )
+                        retry_next_backend = True
+                        break
+                    raise RuntimeError(
+                        f"vLLM container for '{spec.name}' exited early during startup:\n{logs[-6000:]}"
+                    )
+                time.sleep(2.0)
+
+            if retry_next_backend:
+                continue
+
+            logs = self.get_container_logs(250)
+            self.stop_container()
+            raise TimeoutError(
+                f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s\n{logs[-6000:]}"
             )
-            cmd.extend([self.vllm_image, "bash", "-lc", inner_cmd])
-        else:
-            cmd.extend([self.vllm_image, "vllm", "serve", serve_target, *effective_args])
 
-        start_t = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Failed to start vLLM container for {spec.name}: {proc.stderr.strip()}")
-
-        deadline = start_t + ready_timeout_s
-        while time.perf_counter() < deadline:
-            try:
-                req = urllib.request.Request(
-                    health_url,
-                    headers={"Authorization": f"Bearer {spec.api_key}"},
-                )
-                with urllib.request.urlopen(req, timeout=3.0) as resp:
-                    if resp.status == 200:
-                        return time.perf_counter() - start_t
-            except Exception:
-                pass
-            if self.is_container_running() is False:
-                logs = self.get_container_logs(250)
-                self.stop_container()
-                raise RuntimeError(
-                    f"vLLM container for '{spec.name}' exited early during startup:\n{logs[-6000:]}"
-                )
-            time.sleep(2.0)
-
-        logs = self.get_container_logs(250)
-        self.stop_container()
-        raise TimeoutError(
-            f"vLLM container for '{spec.name}' did not become ready within {ready_timeout_s}s\n{logs[-6000:]}"
+        raise RuntimeError(
+            f"vLLM container for '{spec.name}' exited early during startup:\n{last_logs[-6000:]}"
         )
 
 

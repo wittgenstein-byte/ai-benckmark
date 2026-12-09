@@ -387,6 +387,100 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertGreaterEqual(len(spec.api_key), 32)
             self.assertIn(f"VLLM_API_KEY={spec.api_key}", docker_run_cmd)
 
+    def test_orchestrator_retries_triton_attn_when_flashinfer_crashes(self) -> None:
+        from ocr_benchmark.lifecycle import DockerModelOrchestrator
+
+        spec = OCRModelSpec(
+            name="openthai-ocr-md-2.0",
+            display_name="OpenThai MD 2.0",
+            engine_type="openthai_md",
+            hf_repo_id="iapp/OpenThai2.2-OCR-Markdown-20261127",
+            revision="v2.0.0",
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="test-secret-key",
+            vllm_serve_args=["--served-model-name", "openthai-ocr-md-2.0", "--dtype", "bfloat16"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            orch = DockerModelOrchestrator(vllm_image="ocr-vllm-spark:latest")
+            run_cmds: list[list[str]] = []
+            url_calls = 0
+
+            class _FakeResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def _fake_run(cmd, **kwargs):
+                if len(cmd) > 2 and cmd[0] == "docker" and cmd[1] == "run":
+                    run_cmds.append(cmd)
+                return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+            def _fake_urlopen(req, timeout=3.0):
+                nonlocal url_calls
+                url_calls += 1
+                if len(run_cmds) == 1:
+                    raise OSError("connection refused")
+                return _FakeResp()
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in {"OCR_DOCKER_NETWORK", "VLLM_ATTENTION_BACKEND"}}
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch("ocr_benchmark.lifecycle.subprocess.run", side_effect=_fake_run),
+                patch("ocr_benchmark.lifecycle.urllib.request.urlopen", side_effect=_fake_urlopen),
+                patch.object(orch, "is_container_running", side_effect=[False, True]),
+                patch.object(
+                    orch,
+                    "get_container_logs",
+                    return_value='File "/usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/flashinfer.py", line 12, in <module>\nPermissionError: /usr/local/lib/python3.12/dist-packages/flashinfer_cubin',
+                ),
+            ):
+                orch.start_vllm_for_model(spec, cache_dir, ready_timeout_s=5.0)
+
+            self.assertEqual(len(run_cmds), 2)
+            second_cmd = run_cmds[1]
+            self.assertIn("FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer", second_cmd)
+            self.assertIn("PYTHONPATH=/models/pyshim", second_cmd)
+            self.assertIn("VLLM_ATTENTION_BACKEND=TRITON_ATTN", second_cmd)
+            self.assertIn("--attention-backend TRITON_ATTN", second_cmd[-1])
+            self.assertEqual(orch._fallback_attention_backend, "TRITON_ATTN")
+            self.assertTrue((cache_dir / "pyshim" / "sitecustomize.py").exists())
+
+            # Verify sitecustomize.py masks ABI-broken flash_attn (.so load failure) in an isolated interpreter
+            fake_site = Path(tmp) / "fake_site"
+            (fake_site / "flash_attn").mkdir(parents=True, exist_ok=True)
+            (fake_site / "flash_attn" / "__init__.py").write_text("raise RuntimeError('should be masked')\n", encoding="utf-8")
+            (fake_site / "flash_attn" / "flash_attn_2_cuda.so").write_bytes(b"NOT_A_VALID_SHARED_LIB")
+            dist_info = fake_site / "flash_attn-2.7.0.dist-info"
+            dist_info.mkdir(parents=True, exist_ok=True)
+            (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: flash-attn\nVersion: 2.7.0\n", encoding="utf-8")
+
+            probe_env = dict(os.environ)
+            probe_env["PYTHONPATH"] = f"{cache_dir / 'pyshim'}{os.pathsep}{fake_site}"
+            probe_code = (
+                "import importlib.metadata as md, importlib.util as iu, json; "
+                "assert iu.find_spec('flash_attn') is None; "
+                "assert iu.find_spec('json') is not None; "
+                "pkg_missing = False\n"
+                "try:\n    md.version('flash-attn')\n"
+                "except md.PackageNotFoundError:\n    pkg_missing = True\n"
+                "assert pkg_missing; "
+                "imp_missing = False\n"
+                "try:\n    import flash_attn\n"
+                "except ModuleNotFoundError:\n    imp_missing = True\n"
+                "assert imp_missing; "
+                "print('SHIM_OK')"
+            )
+            shim_proc = __import__("subprocess").run(
+                [sys.executable, "-c", probe_code],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(shim_proc.returncode, 0, msg=shim_proc.stderr + "\n" + shim_proc.stdout)
+            self.assertIn("SHIM_OK", shim_proc.stdout)
+
     def test_no_nonexistent_ngc_latest_tag_defaults(self) -> None:
         for rel_path in (
             "docker/ocr/Dockerfile.vllm.spark",

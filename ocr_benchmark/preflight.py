@@ -182,6 +182,9 @@ def _probe_vllm_docker_cuda(vllm_image: str) -> dict[str, Any]:
         check=False,
     )
     if inspect_proc.returncode != 0:
+        err_txt = (inspect_proc.stderr or inspect_proc.stdout or "").strip()
+        if "permission denied" in err_txt.lower() or "cannot connect to the docker daemon" in err_txt.lower():
+            return {"ok": False, "detail": f"Docker socket access failed inside container: {err_txt} (check DOCKER_GID in .env)"}
         return {"ok": False, "detail": f"Docker image '{vllm_image}' not built locally"}
 
     probe_cmd = [

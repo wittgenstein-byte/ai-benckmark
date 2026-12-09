@@ -35,7 +35,18 @@ RUN set -eux; \
       (uv pip install --system "vllm>=0.25.0,<0.33" --torch-backend=cu130 || pip install --upgrade --extra-index-url https://download.pytorch.org/whl/cu130 "vllm>=0.25.0,<0.33"); \
       pip install --upgrade "transformers>=5.14.1,<5.20" "huggingface-hub[cli]>=1.24.0,<2" Pillow; \
     fi; \
-    python3 -c 'import re, vllm, transformers, huggingface_hub; parse=lambda s: tuple(int(x or 0) for x in re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", s).groups()); vv, tv, hv = parse(vllm.__version__), parse(transformers.__version__), parse(huggingface_hub.__version__); print(f"Verified runtime: vllm={vllm.__version__} transformers={transformers.__version__} huggingface_hub={huggingface_hub.__version__}"); assert (0,25,0)<=vv<(0,33,0), f"Unsupported vllm: {vllm.__version__}"; assert (5,14,1)<=tv<(5,20,0), f"Unsupported transformers: {transformers.__version__}"; assert (1,24,0)<=hv<(2,0,0), f"Unsupported huggingface_hub: {huggingface_hub.__version__}"'
+    python3 -c 'import re, vllm, transformers, huggingface_hub; parse=lambda s: tuple(int(x or 0) for x in re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", s).groups()); vv, tv, hv = parse(vllm.__version__), parse(transformers.__version__), parse(huggingface_hub.__version__); print(f"Verified runtime: vllm={vllm.__version__} transformers={transformers.__version__} huggingface_hub={huggingface_hub.__version__}"); assert (0,25,0)<=vv<(0,33,0), f"Unsupported vllm: {vllm.__version__}"; assert (5,14,1)<=tv<(5,20,0), f"Unsupported transformers: {transformers.__version__}"; assert (1,24,0)<=hv<(2,0,0), f"Unsupported huggingface_hub: {huggingface_hub.__version__}"'; \
+    for mod_pkg in "flash_attn:flash-attn flash_attn" "flashinfer:flashinfer flashinfer-python flashinfer-cubin"; do \
+      mod="${mod_pkg%%:*}"; pkgs="${mod_pkg#*:}"; \
+      if python3 -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('${mod}') else 1)" 2>/dev/null; then \
+        if ! python3 -c "import torch, ${mod}" >/dev/null 2>&1; then \
+          echo "Removing ABI-incompatible ${mod} (${pkgs})..."; \
+          pip uninstall -y ${pkgs} || true; \
+        fi; \
+      fi; \
+    done; \
+    python3 -c 'import pathlib, site; [p.chmod(0o777) for root in site.getsitepackages() if pathlib.Path(root).exists() for d in pathlib.Path(root).glob("flashinfer*") for p in ([d] + list(d.rglob("*"))) if p.is_dir()]' || true; \
+    mkdir -p /tmp/flashinfer /tmp/flashinfer_cache && chmod 1777 /tmp/flashinfer /tmp/flashinfer_cache
 
 WORKDIR /workspace
 ENTRYPOINT []
