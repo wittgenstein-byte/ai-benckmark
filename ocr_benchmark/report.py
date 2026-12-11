@@ -12,7 +12,15 @@ from typing import Any
 from llm_benchmark.monitor import BottleneckDiagnosis, SystemSummary
 from ocr_benchmark.config import OCRBenchmarkConfig, OCRModelSpec
 from ocr_benchmark.metrics import ModelAggregateMetrics, compute_paired_bootstrap_ci
+from ocr_benchmark.postprocessors import is_model_table_capable
 from ocr_benchmark.visualizer import sanitize_slug
+
+
+def _is_item_table_capable(item: dict[str, Any]) -> bool:
+    metrics = item.get("metrics") or {}
+    if "table_capable" in metrics and metrics["table_capable"] is not None:
+        return bool(metrics["table_capable"])
+    return is_model_table_capable(item.get("model"))
 
 
 def _extract_hw_label(item: dict[str, Any]) -> tuple[str, str]:
@@ -54,6 +62,7 @@ def save_leaderboard_and_report(
         pred_file = run_dir / "models" / sanitize_slug(m_name) / "predictions.jsonl"
         if not pred_file.exists():
             continue
+        item_table_capable = _is_item_table_capable(item)
         by_doc: dict[str, dict[str, Any]] = {}
         for line in pred_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -64,7 +73,12 @@ def save_leaderboard_and_report(
                 continue
             d_id = str(rec.get("doc_id", ""))
             if d_id:
-                by_doc[d_id] = rec
+                if not item_table_capable and isinstance(rec.get("metrics"), dict):
+                    rec_copy = dict(rec)
+                    rec_copy["metrics"] = {**rec["metrics"], "teds": None}
+                    by_doc[d_id] = rec_copy
+                else:
+                    by_doc[d_id] = rec
         if by_doc:
             records_by_model[m_name] = list(by_doc.values())
 
@@ -140,8 +154,8 @@ def save_leaderboard_and_report(
     md_lines.extend([
         "## แกนที่ 1: ความแม่นยำการอ่านตัวเขียนและความเร็ว (Text Recognition Accuracy vs Speed p95)",
         "",
-        "| อันดับ | โมเดล | GPU / Host | Speed Mode | CER (%) | Char Acc (%) | Word F1 (%) | Thai WER (%) | ตกหล่นจริง (True Del) | สลับตำแหน่ง (Reloc) | อ่านเพี้ยน (Sub) | Latency p95 (ms) | TTFT p95 (ms) | Pages/sec | Pages/Min | Pages/Day | Peak RAM/VRAM | ลบไฟล์คืนดิสก์ |",
-        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| อันดับ | โมเดล | GPU / Host | Speed Mode | CER (%) | CER-NoSpace (%) | Char Acc (%) | Word F1 (%) | Thai WER (%) | ตกหล่นจริง (True Del) | สลับตำแหน่ง (Reloc) | อ่านเพี้ยน (Sub) | Latency p95 (ms) | TTFT p95 (ms) | Pages/sec | Pages/Min | Pages/Day | Peak RAM/VRAM | ลบไฟล์คืนดิสก์ |",
+        "|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
 
     for rank, item in enumerate(sorted_results, 1):
@@ -161,6 +175,7 @@ def save_leaderboard_and_report(
         word_f1_pct = float(m.get("micro_word_f1", 0.0)) * 100.0
         true_del = int(m.get("total_true_deletions", m.get("total_deletions", 0)))
         reloc_ch = int(m.get("total_relocated_chars", 0))
+        cer_ns_pct = float(m.get("micro_cer_nospace", m["micro_cer"])) * 100.0
 
         _, hw_label = _extract_hw_label(item)
         s_mode = str(m.get("speed_mode") or "configured")
@@ -182,7 +197,7 @@ def save_leaderboard_and_report(
 
         md_lines.append(
             f"| {rank} | `{item['model']['name']}` | {hw_label} | {mode_str} | **{m['micro_cer'] * 100:.2f}%** | "
-            f"**{m['char_accuracy_pct']:.2f}%** | **{word_f1_pct:.2f}%** | {m['micro_thai_wer'] * 100:.2f}% | "
+            f"{cer_ns_pct:.2f}% | **{m['char_accuracy_pct']:.2f}%** | **{word_f1_pct:.2f}%** | {m['micro_thai_wer'] * 100:.2f}% | "
             f"{true_del:,} | {reloc_ch:,} | {m['total_substitutions']:,} | "
             f"**{m['latency_p95_ms']:.1f}** | {ttft_str} | {pps_str} | {ppm_val:.1f} | "
             f"{ppd_val:,.0f} | {mem_str} | {purge_str} |"
@@ -190,16 +205,30 @@ def save_leaderboard_and_report(
 
     md_lines.extend([
         "",
-        "## แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy — TEDS & Unified 2D Grid Validity)",
+        "## แกนที่ 2: ความแม่นยำโครงสร้างตาราง (Table Structure Accuracy — TEDS, TEDS-Norm & Unified 2D Grid Validity)",
         "",
-        "| อันดับ | โมเดล | TEDS (%) | TEDS-Struct (%) | หน้าที่ GT มีตาราง | ตารางที่สร้าง (หน้า/ตาราง) | Render% | Grid-strict% | RowCons (%) | แถวล้น (Overflow) |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| อันดับ | โมเดล | TEDS (%) | TEDS-Struct (%) | TEDS-Norm (%) | หน้าที่ GT มีตาราง | ตารางที่สร้าง (หน้า/ตาราง) | Render% | Grid-strict% | RowCons (%) | แถวล้น (Overflow) |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
 
-    for rank, item in enumerate(sorted_results, 1):
+    capable_items = sorted(
+        [it for it in sorted_results if _is_item_table_capable(it)],
+        key=lambda it: (
+            -(float(it["metrics"]["avg_teds"]) if it["metrics"].get("avg_teds") is not None else -1.0),
+            -(float(it["metrics"]["avg_teds_canonical"]) if it["metrics"].get("avg_teds_canonical") is not None else -1.0),
+            float(it["metrics"]["micro_cer"]),
+        ),
+    )
+    plain_items = [it for it in sorted_results if not _is_item_table_capable(it)]
+    track2_rows: list[tuple[str, dict[str, Any], bool]] = [
+        (str(idx), it, True) for idx, it in enumerate(capable_items, 1)
+    ] + [("-", it, False) for it in plain_items]
+
+    for rank_label, item, item_capable in track2_rows:
         m = item["metrics"]
         avg_teds = m.get("avg_teds")
         avg_teds_s = m.get("avg_teds_struct")
+        avg_teds_norm = m.get("avg_teds_canonical")
         gt_tbl_pages = int(m.get("gt_table_pages", 0))
         pred_tbl_pages = int(m.get("pages_with_pred_tables", 0))
         total_tbls = int(m.get("total_pred_tables", pred_tbl_pages))
@@ -208,8 +237,14 @@ def save_leaderboard_and_report(
         row_cons_pct = m.get("table_row_consistency_pct")
         overflow_cnt = int(m.get("table_overflow_count", 0))
 
-        teds_str = f"**{avg_teds * 100:.2f}%**" if avg_teds is not None else "N/A"
-        teds_s_str = f"{avg_teds_s * 100:.2f}%" if avg_teds_s is not None else "N/A"
+        if item_capable:
+            teds_str = f"**{avg_teds * 100:.2f}%**" if avg_teds is not None else "N/A"
+            teds_s_str = f"{avg_teds_s * 100:.2f}%" if avg_teds_s is not None else "N/A"
+            teds_norm_str = f"**{avg_teds_norm * 100:.2f}%**" if avg_teds_norm is not None else "N/A"
+        else:
+            teds_str = "N/A (Plain OCR)"
+            teds_s_str = "N/A"
+            teds_norm_str = "N/A"
         created_str = f"{pred_tbl_pages} / {total_tbls}"
         render_str = f"{render_pct:.1f}%" if render_pct is not None else "-"
         strict_str = f"**{strict_pct:.1f}%**" if strict_pct is not None else "-"
@@ -217,7 +252,7 @@ def save_leaderboard_and_report(
         overflow_str = f"{overflow_cnt}" if total_tbls > 0 else "-"
 
         md_lines.append(
-            f"| {rank} | `{item['model']['name']}` | {teds_str} | {teds_s_str} | "
+            f"| {rank_label} | `{item['model']['name']}` | {teds_str} | {teds_s_str} | {teds_norm_str} | "
             f"{gt_tbl_pages} | {created_str} | {render_str} | "
             f"{strict_str} | {row_cons_str} | {overflow_str} |"
         )
@@ -276,7 +311,16 @@ def save_leaderboard_and_report(
         m = item["metrics"]
         sys_sum = item["system"]
         b = item["bottleneck"]
-        teds_desc = f"{m['avg_teds'] * 100:.2f}%" if m.get("avg_teds") is not None else "N/A (Flat GT)"
+        item_capable = _is_item_table_capable(item)
+        if not item_capable:
+            teds_desc = "N/A (Plain OCR)"
+        else:
+            teds_desc = f"{m['avg_teds'] * 100:.2f}%" if m.get("avg_teds") is not None else "N/A (Flat GT)"
+        teds_norm_desc = (
+            f" | TEDS-Norm `{m['avg_teds_canonical'] * 100:.2f}%`"
+            if (item_capable and m.get("avg_teds_canonical") is not None)
+            else ""
+        )
         p_pct = m.get("table_parse_pct") if m.get("table_parse_pct") is not None else m.get("table_parse_validity_pct")
         r_pct = m.get("table_render_pct")
         s_pct = m.get("table_grid_strict_pct")
@@ -303,12 +347,13 @@ def save_leaderboard_and_report(
             f"### `{spec['name']}` ({spec['display_name']})",
             f"- **ฮาร์ดแวร์ที่รัน**: `{hw_label}` (profile: `{spec.get('hardware_profile') or 'default'}` | speed_mode: `{m.get('speed_mode', 'configured')}`)",
             (
-                f"- **แกนที่ 1 (การอ่านข้อความ)**: CER `{m['micro_cer'] * 100:.2f}%` | Char Acc `{m['char_accuracy_pct']:.2f}%` | "
+                f"- **แกนที่ 1 (การอ่านข้อความ)**: CER `{m['micro_cer'] * 100:.2f}%` | "
+                f"CER-NoSpace `{float(m.get('micro_cer_nospace', m['micro_cer'])) * 100:.2f}%` | Char Acc `{m['char_accuracy_pct']:.2f}%` | "
                 f"Word F1 `{float(m.get('micro_word_f1', 0.0)) * 100:.2f}%` | Thai WER `{m['micro_thai_wer'] * 100:.2f}%` | "
                 f"TrueDel `{int(m.get('total_true_deletions', m['total_deletions'])):,}` | Reloc `{int(m.get('total_relocated_chars', 0)):,}` | "
                 f"Completeness `{m['avg_completeness_ratio'] * 100:.1f}%` (หน้าข้อความหายผิดปกติ: `{m['recall_warning_pages']}` หน้า)"
             ),
-            f"- **แกนที่ 2 (โครงสร้างตาราง)**: TEDS `{teds_desc}` | พบตาราง `{m.get('pages_with_pred_tables', 0)}` หน้า (`{m.get('total_pred_tables', m.get('pages_with_pred_tables', 0))}` ตาราง) | {grid_desc}",
+            f"- **แกนที่ 2 (โครงสร้างตาราง)**: TEDS `{teds_desc}`{teds_norm_desc} | พบตาราง `{m.get('pages_with_pred_tables', 0)}` หน้า (`{m.get('total_pred_tables', m.get('pages_with_pred_tables', 0))}` ตาราง) | {grid_desc}",
             f"- **ความเร็วและปริมาณงาน**: Single-Page Latency p95 **`{m['latency_p95_ms']:.1f} ms`** (`{m['latency_p95_s']:.2f} s`){tp_note} | `{m['chars_per_sec']:.1f} chars/s`",
             f"- **วงจรโหลด/คืนพื้นที่**: Pull `{m['pull_time_s']:.1f} s` | Load/Ready `{m['load_ready_time_s']:.1f} s` | Disk `{m['model_disk_gb']:.2f} GB` | Purged `{m['purged_freed_gb']:.2f} GB` (`{m['weights_purged']}`)",
             f"- **ทรัพยากรเครื่อง**: CPU avg `{sys_sum.get('cpu_avg_pct', 0.0):.1f}%` | RAM peak `{sys_sum.get('ram_peak_used_gb', 0.0):.1f} GB` | Bottleneck: `{b['primary_bottleneck']}`",

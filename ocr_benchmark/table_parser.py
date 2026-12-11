@@ -86,6 +86,7 @@ class ParsedTable:
     has_row_underflow: bool = False
     has_dangling_rowspan: bool = False
     has_span_collision: bool = False
+    row_barriers: list[bool] = field(default_factory=list)
 
     @property
     def num_rows(self) -> int:
@@ -210,6 +211,7 @@ def validate_table_grid(
     parse_ok: bool,
     declared_cols: int | None = None,
     base_notes: list[str] | None = None,
+    row_barriers: list[bool] | None = None,
 ) -> ParsedTable:
     """Expand cells with colspan/rowspan into a 2D occupancy grid and score multi-level validity."""
     notes = list(base_notes or [])
@@ -331,6 +333,7 @@ def validate_table_grid(
         has_row_underflow=has_underflow,
         has_dangling_rowspan=dangling_rowspan,
         has_span_collision=span_collision,
+        row_barriers=list(row_barriers) if row_barriers is not None else [False] * num_r,
     )
 
 
@@ -745,7 +748,8 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
             for frags, _, _ in parsed_cells
         ) or any(rs > 1 or cs > 1 for _, rs, cs in parsed_cells)
         is_spanned_shadow_row = rem_phys_rowspan > 0 and len(parsed_cells) > 1
-        if not has_raw_content and not is_spanned_shadow_row:
+        is_explicit_empty_row = len(raw_cells) > 1
+        if not has_raw_content and not is_spanned_shadow_row and not is_explicit_empty_row:
             if had_rule:
                 pending_rule = True
             continue
@@ -761,62 +765,17 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
             base_notes=notes + ["empty_table"],
         )
 
-    # Group physical rows into logical rows (merging wrapped multi-line sub-rows)
-    logical_groups: list[list[_PhysicalLaTeXRow]] = []
-    for prow in phys_rows:
-        if not logical_groups:
-            logical_groups.append([prow])
-            continue
-        prev_group = logical_groups[-1]
-        prev_width = sum(cs for _, _, cs in prev_group[0].cells)
-        curr_width = sum(cs for _, _, cs in prow.cells)
-        curr_texts = [join_thai_multiline_fragments(frags, join_mode=join_mode) for frags, _, _ in prow.cells]
-        curr_raw_clean = [normalize_thai_chars(clean_latex_inline_markup(" ".join(frags))) for frags, _, _ in prow.cells]
-        sub_depth = len(prev_group)
-        covered_cols = {c_idx for c_idx, (_, rs, _) in enumerate(prev_group[0].cells) if rs > sub_depth}
-        unspanned_indices = [i for i in range(len(curr_texts)) if i not in covered_cols]
-        unspanned_raw_empty = sum(1 for i in unspanned_indices if not curr_raw_clean[i])
-        col0_not_covered_and_empty = (0 not in covered_cols) and len(curr_raw_clean) > 0 and not curr_raw_clean[0]
-        starts_new_item = bool(curr_texts and re.match(r"^\s*(?:\d+[.)]|\(\d+\))", curr_texts[0]))
-
-        should_merge = False
-        if not prow.had_rule_before and curr_width == prev_width and not covered_cols and any(curr_raw_clean):
-            min_empty_needed = (len(unspanned_indices) + 1) // 2
-            if col0_not_covered_and_empty and unspanned_raw_empty >= min_empty_needed:
-                should_merge = True
-            elif (
-                not starts_new_item
-                and unspanned_raw_empty > 0
-                and len(unspanned_indices) >= 2
-                and unspanned_raw_empty >= min_empty_needed
-            ):
-                should_merge = True
-        if should_merge:
-            prev_group.append(prow)
-        else:
-            logical_groups.append([prow])
-
-    # Build final TableCell rows
+    # Build raw pre-merge physical rows identically to HTML/Markdown (sub-row merging moves to canonicalize_table_grid)
     final_rows: list[list[TableCell]] = []
-    for grp in logical_groups:
-        num_c = len(grp[0].cells)
-        col_frags: list[list[str]] = [[] for _ in range(num_c)]
-        col_rowspans = [1] * num_c
-        col_colspans = [1] * num_c
-        for sub_idx, sub in enumerate(grp):
-            for c_idx, (frags, rs, cs) in enumerate(sub.cells[:num_c]):
-                if sub_idx == 0:
-                    col_rowspans[c_idx] = rs
-                    col_colspans[c_idx] = cs
-                col_frags[c_idx].extend(frags)
-
+    final_barriers: list[bool] = []
+    for prow in phys_rows:
         row_cells: list[TableCell] = []
-        for c_idx in range(num_c):
-            merged_txt = join_thai_multiline_fragments(col_frags[c_idx], join_mode=join_mode)
-            rs = col_rowspans[c_idx]
-            cs = col_colspans[c_idx]
-            row_cells.append(TableCell(text=merged_txt, rowspan=rs, colspan=cs, is_header=(len(final_rows) == 0)))
+        is_hdr = len(final_rows) == 0
+        for frags, rs, cs in prow.cells:
+            cell_txt = join_thai_multiline_fragments(frags, join_mode=join_mode)
+            row_cells.append(TableCell(text=cell_txt, rowspan=rs, colspan=cs, is_header=is_hdr))
         final_rows.append(row_cells)
+        final_barriers.append(bool(prow.had_rule_before))
 
     # Resolve 2D \multirow spans: strip empty shadowed placeholders, handle HTML-style omitted `&`,
     # and clamp line-height \multirow{k} values when the following row places real content in that column.
@@ -914,6 +873,7 @@ def parse_latex_tabular(raw_block: str, join_mode: str = "smart_thai") -> Parsed
         parse_ok=is_closed,
         declared_cols=declared_cols,
         base_notes=notes,
+        row_barriers=final_barriers,
     )
 
 
@@ -1060,21 +1020,32 @@ def _split_md_pipe_row(line: str) -> list[str]:
     return [p.replace(r"\|", "|").strip() for p in parts]
 
 
+def _is_outer_pipe_line(line: str) -> bool:
+    s = line.strip()
+    return bool(s.startswith("|") and s.endswith("|") and not s.endswith(r"\|") and len(_split_md_pipe_row(s)) >= 2)
+
+
 def parse_markdown_table(raw_md: str, join_mode: str = "smart_thai") -> ParsedTable:
-    """Parse a Markdown pipe table into a ParsedTable."""
+    """Parse a headered or headerless Markdown pipe table into a ParsedTable."""
     lines = [ln for ln in raw_md.splitlines() if ln.strip()]
-    if len(lines) < 2 or not _MD_SEP_LINE_RE.match(lines[1]):
-        return validate_table_grid([], source_format="markdown", parse_ok=False, base_notes=["invalid_md_table"])
-    sep_cols = len(_split_md_pipe_row(lines[1]))
+    sep_indices = [idx for idx, ln in enumerate(lines) if _MD_SEP_LINE_RE.match(ln.strip())]
+    if sep_indices:
+        sep_cols = len(_split_md_pipe_row(lines[sep_indices[0]]))
+        declared = sep_cols if sep_cols > 0 else None
+        data_lines = [ln for idx, ln in enumerate(lines) if idx not in sep_indices]
+    else:
+        if len(lines) < 2 or not all(_is_outer_pipe_line(ln) for ln in lines):
+            return validate_table_grid([], source_format="markdown", parse_ok=False, base_notes=["invalid_md_table"])
+        declared = None
+        data_lines = lines
+
     rows: list[list[TableCell]] = []
-    for idx, ln in enumerate(lines):
-        if idx == 1:
-            continue
+    for idx, ln in enumerate(data_lines):
         cells_raw = _split_md_pipe_row(ln)
         row_cells = [
             TableCell(
                 text=join_thai_multiline_fragments([c], join_mode=join_mode),
-                is_header=(idx == 0),
+                is_header=(idx == 0 and bool(sep_indices)),
             )
             for c in cells_raw
         ]
@@ -1083,7 +1054,7 @@ def parse_markdown_table(raw_md: str, join_mode: str = "smart_thai") -> ParsedTa
         rows=rows,
         source_format="markdown",
         parse_ok=bool(rows),
-        declared_cols=sep_cols if sep_cols > 0 else None,
+        declared_cols=declared,
         base_notes=[],
     )
 
@@ -1110,7 +1081,7 @@ def _find_html_table_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _find_md_table_spans(text: str) -> list[tuple[int, int]]:
-    """Find character `(start, end)` spans of Markdown pipe tables in `text`."""
+    """Find character `(start, end)` spans of headered or headerless Markdown pipe tables in `text`."""
     spans: list[tuple[int, int]] = []
     lines = text.splitlines(keepends=True)
     offsets: list[int] = []
@@ -1125,32 +1096,55 @@ def _find_md_table_spans(text: str) -> list[tuple[int, int]]:
         ln0 = lines[i].strip()
         ln1 = lines[i + 1].strip()
         if "|" in ln0 and _MD_SEP_LINE_RE.match(ln1):
+            sep_cols = len(_split_md_pipe_row(ln1))
+            min_cols = max(3, sep_cols - 1) if sep_cols >= 3 else max(2, sep_cols)
             j = i + 2
-            while j < n and "|" in lines[j] and lines[j].strip():
-                j += 1
+            while j < n and lines[j].strip():
+                cand = lines[j].strip()
+                if (
+                    _is_outer_pipe_line(cand)
+                    or _MD_SEP_LINE_RE.match(cand)
+                    or ("|" in cand and len(_split_md_pipe_row(cand)) >= min_cols)
+                ):
+                    j += 1
+                else:
+                    break
             start_off = offsets[i]
             end_off = offsets[j - 1] + len(lines[j - 1])
             spans.append((start_off, end_off))
             i = j
+        elif _is_outer_pipe_line(ln0) and not _MD_SEP_LINE_RE.match(ln0):
+            j = i + 1
+            while j < n and lines[j].strip():
+                cand = lines[j].strip()
+                if _is_outer_pipe_line(cand) or _MD_SEP_LINE_RE.match(cand):
+                    j += 1
+                else:
+                    break
+            data_lines = [lines[k] for k in range(i, j) if not _MD_SEP_LINE_RE.match(lines[k].strip())]
+            if len(data_lines) >= 2 and any(any(c.strip() for c in _split_md_pipe_row(dl)) for dl in data_lines):
+                col_counts = [len(_split_md_pipe_row(dl)) for dl in data_lines]
+                modal_cols = Counter(col_counts).most_common(1)[0][0]
+                ok_shape = (
+                    (modal_cols >= 3 and sum(1 for c in col_counts if abs(c - modal_cols) <= 1) >= 2)
+                    or (modal_cols == 2 and len(data_lines) >= 3 and len(set(col_counts)) == 1)
+                )
+                if ok_shape:
+                    start_off = offsets[i]
+                    end_off = offsets[j - 1] + len(lines[j - 1])
+                    spans.append((start_off, end_off))
+                    i = j
+                    continue
+            i += 1
         else:
             i += 1
     return spans
 
 
-def extract_tables_and_segments(
-    raw_text: str,
-    join_mode: str = "smart_thai",
-) -> tuple[list[tuple[str, str | ParsedTable]], list[ParsedTable]]:
-    """Extract ordered document segments (`('text', str)` / `('table', ParsedTable)`) and tables."""
-    if not raw_text:
-        return [], []
-    cleaned = strip_thinking_and_fences(raw_text)
-    if not cleaned:
-        return [], []
-
+def _find_all_raw_table_spans(cleaned: str) -> list[tuple[int, int, str]]:
+    """Locate ordered non-overlapping `(start, end, format)` table spans in cleaned text."""
     raw_spans: list[tuple[int, int, str]] = []
 
-    # 1. LaTeX tabular environments (including unclosed EOF tables)
     cursor = 0
     while cursor < len(cleaned):
         m = _LATEX_TABULAR_BEGIN_RE.search(cleaned, cursor)
@@ -1164,17 +1158,44 @@ def extract_tables_and_segments(
         raw_spans.append((m.start(), end_idx, "latex"))
         cursor = end_idx
 
-    # 2. HTML <table>...</table> blocks (including unclosed EOF) not overlapping LaTeX spans
     for s_off, e_off in _find_html_table_spans(cleaned):
         if not any(s <= s_off < e or s < e_off <= e for s, e, _ in raw_spans):
             raw_spans.append((s_off, e_off, "html"))
 
-    # 3. Markdown pipe tables not overlapping LaTeX/HTML spans
     for s_off, e_off in _find_md_table_spans(cleaned):
         if not any(s <= s_off < e or s < e_off <= e for s, e, _ in raw_spans):
             raw_spans.append((s_off, e_off, "markdown"))
 
     raw_spans.sort(key=lambda item: item[0])
+    return raw_spans
+
+
+def extract_raw_table_blocks(raw_text: str) -> str:
+    """Extract only raw LaTeX/HTML/Markdown table blocks (excluding prose and page footers)."""
+    if not raw_text:
+        return ""
+    cleaned = strip_thinking_and_fences(raw_text)
+    if not cleaned:
+        return ""
+    spans = _find_all_raw_table_spans(cleaned)
+    if not spans:
+        return ""
+    blocks = [cleaned[s:e].strip() for s, e, _ in spans if cleaned[s:e].strip()]
+    return "\n\n".join(blocks)
+
+
+def extract_tables_and_segments(
+    raw_text: str,
+    join_mode: str = "smart_thai",
+) -> tuple[list[tuple[str, str | ParsedTable]], list[ParsedTable]]:
+    """Extract ordered document segments (`('text', str)` / `('table', ParsedTable)`) and tables."""
+    if not raw_text:
+        return [], []
+    cleaned = strip_thinking_and_fences(raw_text)
+    if not cleaned:
+        return [], []
+
+    raw_spans = _find_all_raw_table_spans(cleaned)
 
     segments: list[tuple[str, str | ParsedTable]] = []
     tables: list[ParsedTable] = []
@@ -1218,6 +1239,175 @@ def _clean_plain_segment(raw_seg: str) -> str:
     return normalize_thai_chars(out)
 
 
+_NUMERIC_CELL_RE = re.compile(r"^(?:[-+]?\d[\d,]*(?:\.\d+)?\s*%?|-|–|—)$")
+_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|\(\d+\))")
+
+
+def _is_numeric_cell(val: str) -> bool:
+    s = val.strip()
+    return bool(s and _NUMERIC_CELL_RE.match(s))
+
+
+def canonicalize_table_grid(tbl: ParsedTable, join_mode: str = "smart_thai") -> ParsedTable:
+    """Normalize any parsed table format into a canonical 2D grid for fair Track 1 & TEDS-Norm."""
+    if not tbl.rows:
+        return tbl
+
+    num_r = len(tbl.rows)
+    grid: list[list[str | None]] = []
+    shadow_grid: list[set[int]] = []
+    colspan_ext_cols: set[int] = set()
+    for r_idx, row in enumerate(tbl.rows):
+        while len(grid) <= r_idx:
+            grid.append([])
+        while len(shadow_grid) <= r_idx:
+            shadow_grid.append(set())
+        c_idx = 0
+        for cell in row:
+            while c_idx < len(grid[r_idx]) and grid[r_idx][c_idx] is not None:
+                c_idx += 1
+            rs = max(1, cell.rowspan)
+            cs = max(1, cell.colspan)
+            for dr in range(rs):
+                rr = r_idx + dr
+                while len(grid) <= rr:
+                    grid.append([])
+                while len(shadow_grid) <= rr:
+                    shadow_grid.append(set())
+                while len(grid[rr]) < c_idx + cs:
+                    grid[rr].append(None)
+                for dc in range(cs):
+                    if dr == 0 and dc == 0:
+                        grid[rr][c_idx + dc] = cell.text
+                    else:
+                        grid[rr][c_idx + dc] = ""
+                        shadow_grid[rr].add(c_idx + dc)
+                        if dc > 0:
+                            colspan_ext_cols.add(c_idx + dc)
+            c_idx += cs
+
+    raw_grid = grid[:num_r]
+    max_c = max((len(r) for r in raw_grid), default=0)
+    dense_rows = [
+        [(r[c] if c < len(r) and r[c] is not None else "") for c in range(max_c)]
+        for r in raw_grid
+    ]
+
+    kept_rows: list[list[str]] = []
+    kept_shadows: list[set[int]] = []
+    kept_barriers: list[bool] = []
+    pending_barrier = False
+    for r_idx, row_vals in enumerate(dense_rows):
+        row_barrier = bool(r_idx < len(tbl.row_barriers) and tbl.row_barriers[r_idx])
+        if all(not v.strip() for v in row_vals):
+            if kept_rows or row_barrier:
+                pending_barrier = True
+            continue
+        kept_rows.append(list(row_vals))
+        kept_shadows.append(set(shadow_grid[r_idx]) if r_idx < len(shadow_grid) else set())
+        kept_barriers.append(True if not kept_rows[:-1] else (pending_barrier or row_barrier))
+        pending_barrier = False
+
+    if not kept_rows:
+        return validate_table_grid(
+            [], source_format=tbl.source_format, parse_ok=tbl.parse_valid, declared_cols=None, base_notes=[]
+        )
+
+    if not tbl.has_row_overflow and not tbl.has_span_collision:
+        keep_cols = [
+            c
+            for c in range(max_c)
+            if any(row[c].strip() for row in kept_rows) or (c in colspan_ext_cols)
+        ]
+        if keep_cols and len(keep_cols) < max_c:
+            col_remap = {old_c: new_c for new_c, old_c in enumerate(keep_cols)}
+            kept_rows = [[row[c] for c in keep_cols] for row in kept_rows]
+            kept_shadows = [{col_remap[c] for c in sh if c in col_remap} for sh in kept_shadows]
+
+        k_cols = len(kept_rows[0]) if kept_rows else 0
+        consolidated: list[list[str]] = []
+        cons_shadows: list[set[int]] = []
+        cons_barriers: list[bool] = []
+        i = 0
+        n_rows = len(kept_rows)
+        while i < n_rows:
+            row_a = kept_rows[i]
+            sh_a = kept_shadows[i]
+            bar_a = kept_barriers[i]
+
+            # Rule M1: Y-offset split where Row A holds right-side numeric values and Row B holds left-side labels
+            if (
+                i + 1 < n_rows
+                and not kept_barriers[i + 1]
+                and not sh_a
+                and not kept_shadows[i + 1]
+                and k_cols >= 3
+            ):
+                row_b = kept_rows[i + 1]
+                fa = {c for c in range(k_cols) if row_a[c].strip()}
+                fb = {c for c in range(k_cols) if row_b[c].strip()}
+                if (
+                    fa
+                    and fb
+                    and fa.isdisjoint(fb)
+                    and max(fb) < min(fa)
+                    and sum(1 for c in fa if _is_numeric_cell(row_a[c])) >= (len(fa) + 1) // 2
+                    and (len(fa) + len(fb)) >= max(3, (k_cols + 1) // 2)
+                ):
+                    merged = [row_b[c] if c in fb else row_a[c] for c in range(k_cols)]
+                    consolidated.append(merged)
+                    cons_shadows.append(set())
+                    cons_barriers.append(bar_a)
+                    i += 2
+                    continue
+
+            cur_row = list(row_a)
+            cur_sh = set(sh_a)
+            consolidated.append(cur_row)
+            cons_shadows.append(cur_sh)
+            cons_barriers.append(bar_a)
+            i += 1
+
+            # Rule M2: Un-ruled wrapped multi-line cell continuation
+            while i < n_rows and not kept_barriers[i] and k_cols >= 2:
+                nxt_row = kept_rows[i]
+                nxt_sh = kept_shadows[i]
+                fa = {c for c in range(k_cols) if cur_row[c].strip()}
+                fb = {c for c in range(k_cols) if nxt_row[c].strip()}
+                if (
+                    fb
+                    and (0 not in fb)
+                    and (0 not in cur_sh)
+                    and not nxt_sh
+                    and fb.issubset(fa)
+                    and len(fa) > len(fb)
+                    and (k_cols - len(fb)) >= (k_cols + 1) // 2
+                    and not _NUMBERED_ITEM_RE.match(nxt_row[min(fb)])
+                    and not any(_is_numeric_cell(cur_row[c]) and _is_numeric_cell(nxt_row[c]) for c in fb)
+                ):
+                    for c in fb:
+                        cur_row[c] = join_thai_multiline_fragments([cur_row[c], nxt_row[c]], join_mode=join_mode)
+                    i += 1
+                else:
+                    break
+
+        kept_rows = consolidated
+        kept_barriers = cons_barriers
+
+    cell_rows = [
+        [TableCell(text=val, rowspan=1, colspan=1, is_header=(r_idx == 0)) for val in row]
+        for r_idx, row in enumerate(kept_rows)
+    ]
+    return validate_table_grid(
+        rows=cell_rows,
+        source_format=tbl.source_format,
+        parse_ok=tbl.parse_valid,
+        declared_cols=None,
+        base_notes=[],
+        row_barriers=kept_barriers,
+    )
+
+
 def flatten_tables_in_text(raw_text: str, mode: str = "row_major", join_mode: str = "smart_thai") -> str:
     """Replace all structured tables in `raw_text` with serialized flat text."""
     segments, tables = extract_tables_and_segments(raw_text, join_mode=join_mode)
@@ -1226,7 +1416,7 @@ def flatten_tables_in_text(raw_text: str, mode: str = "row_major", join_mode: st
     parts: list[str] = []
     for kind, payload in segments:
         if kind == "table" and isinstance(payload, ParsedTable):
-            s = payload.serialize(mode=mode)
+            s = canonicalize_table_grid(payload, join_mode=join_mode).serialize(mode=mode)
             if s:
                 parts.append(s)
         elif kind == "text" and isinstance(payload, str):
@@ -1255,21 +1445,27 @@ def flatten_document_for_eval(pred_raw: str, gt_norm: str | None = None) -> tupl
         rendered = flatten_tables_in_text(pred_raw, mode="row_major", join_mode="smart_thai")
         return rendered, "row_major"
 
-    segments_space, tables_space = extract_tables_and_segments(pred_raw, join_mode="space")
+    segments_space, _ = extract_tables_and_segments(pred_raw, join_mode="space")
     candidates: list[tuple[str, str]] = []
 
     for join_mode, segs in (("smart_thai", segments_smart), ("space", segments_space)):
+        canonical_cache = [
+            canonicalize_table_grid(payload, join_mode=join_mode)
+            if (kind == "table" and isinstance(payload, ParsedTable))
+            else payload
+            for kind, payload in segs
+        ]
         for trav_mode in ("row_major", "col_major", "header_col_major"):
             if join_mode == "space" and trav_mode != "row_major":
                 continue
             parts: list[str] = []
-            for kind, payload in segs:
-                if kind == "table" and isinstance(payload, ParsedTable):
-                    s = payload.serialize(mode=trav_mode)
+            for (kind, _), item in zip(segs, canonical_cache):
+                if kind == "table" and isinstance(item, ParsedTable):
+                    s = item.serialize(mode=trav_mode)
                     if s:
                         parts.append(s)
-                elif kind == "text" and isinstance(payload, str):
-                    s = _clean_plain_segment(payload)
+                elif kind == "text" and isinstance(item, str):
+                    s = _clean_plain_segment(item)
                     if s:
                         parts.append(s)
             candidates.append((trav_mode, normalize_thai_chars(" ".join(parts))))
@@ -1407,3 +1603,13 @@ def compute_teds_score(gt_tables: list[ParsedTable], pred_tables: list[ParsedTab
     teds = max(0.0, 1.0 - (ted_full / max_nodes))
     teds_struct = max(0.0, 1.0 - (ted_struct / max_nodes))
     return teds, teds_struct
+
+
+def compute_canonical_teds_score(
+    gt_tables: list[ParsedTable],
+    pred_tables: list[ParsedTable],
+) -> tuple[float, float]:
+    """Compute cross-format normalized `(TEDS-Norm, TEDS-Norm-Struct)` on canonical 2D grids."""
+    gt_can = [c for c in (canonicalize_table_grid(t) for t in gt_tables) if c.rows]
+    pred_can = [c for c in (canonicalize_table_grid(t) for t in pred_tables) if c.rows]
+    return compute_teds_score(gt_can, pred_can)

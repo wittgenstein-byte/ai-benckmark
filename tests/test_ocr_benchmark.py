@@ -2574,5 +2574,306 @@ class TestMultiMachineDecoupling(unittest.TestCase):
             self.assertIn("Pages/sec", rep_md)
 
 
+class TestModelDecoupledFairEvaluation(unittest.TestCase):
+    def test_page91_openthai_qwen27b_headerless_pipe_table_and_cer_nospace(self) -> None:
+        from ocr_benchmark.dataset import extract_ground_truth_table
+        from ocr_benchmark.table_parser import canonicalize_table_grid, extract_tables_and_segments
+
+        gt = (
+            "| | | | | | | | | | | |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| PR107 | ชุด เปรียบเทียบ | 2.59 | 5.39 | 9.62 | 13.04 | 16.09 | 18.68 | 22.82 | 27.15 | 32.04 |\n"
+            "| | Et. 2.5 เปอร์เซ็นต์ Pa | 2.58 | 5.22 | 9.26 | 13.42 | 16.91 | 20.27 | 24.05 | 28.32 | 32.33 |\n"
+            "| GT1 | ชุด เปรียบเทียบ | 2.60 | 5.50 | 9.10 | 12.36 | 15.30 | 18.59 | 24.33 | 28.32 | 33.80 |\n"
+            "| | Et. 2.5 เปอร์เซ็นต์ Pa | 2.80 | 6.00 | 10.27 | 14.39 | 18.25 | 22.4 | 26.18 | 29.12 | 32.75 |\n"
+            "| PB217 | ชุด เปรียบเทียบ | 3.01 | 6.05 | 9.79 | 13.26 | 17.85 | 21.90 | 29.54 | 37.39 | 46.60 |\n"
+            "| | Et. 2.5 เปอร์เซ็นต์ Pa | 3.05 | 6.05 | 10.27 | 14.30 | 20.20 | 26.28 | 32.52 | 37.89 | 46.30 |\n"
+            "| PB260 | ชุด เปรียบเทียบ | 3.67 | 8.02 | 12.45 | 18.23 | 22.77 | 26.44 | 35.96 | 43.11 | 50.03 |\n"
+            "| | Et. 2.5 เปอร์เซ็นต์ Pa | 3.83 | 8.43 | 13.79 | 20.12 | 26.23 | 32.52 | 37.58 | 42.93 | 48.84 |\n\n"
+            "สรุปผลการทดลอง พบว่า ผลของการกระตุ้นแก๊สเอทธิลีนในระบบ LFT การใช้แก๊สหรือ GST ประสบความสำเร็จ ทำให้ได้รับผลผลิตสูง ลดการสิ้นเปลืองของเปลือก "
+            "การเจาะแก๊สเอทธิลีนของยางพันธุ์ RRIC100 ทำให้ปริมาณผลผลิตน้ำยางต่ำ การใช้แก๊สในปริมาณที่ถี่ทำให้เกิดอาการเปลือกแห้งเพิ่มมากขึ้น "
+            "และสิ้นเปลืองเปลือกมากกว่าชุดควบคุม (ชุดเปรียบเทียบ) **Silpi, *et. al.* (2006)** ศึกษากลไกการกระจายตัวของน้ำตาลซูโครสในยางพารา 3 พันธุ์ คือ RRIM600, PB25 และ GT1 "
+            "ซึ่งได้รับผลกระทบจากการกระตุ้นน้ำยางต่อเนื้อไม้ มีวิธีการ ได้แก่ วัดความยาวรอบลำต้น ใช้ระบบกรีดแบบ ½ S d/3 6d/7 คือ ชุดเปรียบเทียบ, ½ S d/3 6d/7 Et 2.5 เปอร์เซ็นต์ 5/y "
+            "และ ½ S d/3 6d/7 Et 2.5เปอร์เซ็นต์ 12/y ผลการทดลอง พบว่า การใช้ระบบ ชุดเปรียบเทียบ มีความแตกต่างกัน 3 พันธุ์ GT1 ให้ผลผลิต 13.7 กรัม/ต้น/ครั้งกรีด, "
+            "พันธุ์ RRIM600 ให้ผลผลิต 40.3 กรัม/ต้น/ครั้งกรีด และ พันธุ์ PB235 ให้ผลผลิต 54.1 กรัม/ต้น/ครั้งกรีด การใช้ระบบ Et 5/y สำหรับพันธุ์ GT1 ให้ผลผลิต 19.9 กรัม/ต้น/ครั้งกรีด, "
+            "พันธุ์ RRIM600 ให้ผลผลิต 40.0 กรัม/ต้น/ครั้งกรีด และ พันธุ์ PB235 ให้ผลผลิต 39.7 กรัม/ต้น/ครั้งกรีด\n"
+            "91 | ห น้ า"
+        )
+        pred = (
+            "| | | | 2.59 | 5.39 | 9.62 | 13.04 | 16.09 | 18.68 | 22.82 | 27.15 | 32.04 |\n"
+            "| PR107 | ชุดเปรียบเทียบ | | | | | | | | | | |\n"
+            "| | Et. 2.5 เปรอร์เซ็นต์ Pa | | 2.58 | 5.22 | 9.26 | 13.42 | 16.91 | 20.27 | 24.05 | 28.32 | 32.33 |\n"
+            "| | | | | | | | | | | | |\n"
+            "| | | | 2.60 | 5.50 | 9.10 | 12.36 | 15.30 | 18.59 | 24.33 | 28.32 | 33.80 |\n"
+            "| GT1 | ชุดเปรียบเทียบ | | | | | | | | | | |\n"
+            "| | Et. 2.5 เปรอร์เซ็นต์ Pa | | 2.80 | 6.00 | 10.27 | 14.39 | 18.25 | 22.4 | 26.18 | 29.12 | 32.75 |\n"
+            "| | | | | | | | | | | | |\n"
+            "| | | | 3.01 | 6.05 | 9.79 | 13.26 | 17.85 | 21.90 | 29.54 | 37.39 | 46.60 |\n"
+            "| PB217 | ชุดเปรียบเทียบ | | | | | | | | | | |\n"
+            "| | Et. 2.5 เปรอร์เซ็นต์ Pa | | 3.05 | 6.05 | 10.27 | 14.30 | 20.20 | 26.28 | 32.52 | 37.89 | 46.30 |\n"
+            "| | | | | | | | | | | | |\n"
+            "| | | | 3.67 | 8.02 | 12.45 | 18.23 | 22.77 | 26.44 | 35.96 | 43.11 | 50.03 |\n"
+            "| PB260 | ชุดเปรียบเทียบ | | | | | | | | | | |\n"
+            "| | Et. 2.5 เปรอร์เซ็นต์ Pa | | 3.83 | 8.43 | 13.79 | 20.12 | 26.23 | 32.52 | 37.58 | 42.93 | 48.84 |\n\n"
+            "สรุปผลการทดลอง พบว่า ผลของการกระตุ้นแก๊สเอทิลิเนในระบบ LFT การใช้แก๊สหรือ GST ประสบความสำเร็จ ทำให้ได้รับผลผลิตสูง ลดการสิ้นเปลืองของเปลือก "
+            "การเจาะแก๊สเอทิลิเนของยางพันธุ์ RRIC100 ทำให้ปริมาณผลผลิตน้อยลง การใช้แก๊สในปริมาณที่สิ่ทำให้เกิดอาการเปลือกแห้งเพิ่มมากขึ้น "
+            "และสิ้นเปลืองเปลือกมากกว่าชุดควบคุม (ชุดเปรียบเทียบ) Silpi, et. al. (2006) ศึกษาจากไกการกระจายตัวของน้ำตาลซูโครสในยางพารา 3 พันธุ์ คือ RRIM600, PB25 และ GT1 "
+            "ซึ่งได้รับผลกระทบจากการกระตุ้นน้ำยางต่อเนื่องไม่มีวิธีการ ได้แก่ วัดความยาวรอบลำต้น ใช้ระบบกรีดแบบ ½ S d/3 6d/7 คือ ชุดเปรียบเทียบ, ½ S d/3 6d/7 Et 2.5 เปรอร์เซ็นต์ 5/y "
+            "และ ½ S d/3 6d/7 Et 2.5 เปรอร์เซ็นต์ 12/y ผลการทดลองพบว่า การใช้ระบบ ชุดเปรียบเทียบ มีความแตกต่างกัน 3 พันธุ์ GT1 ให้ผลผลิต 13.7 กรัม/ต้น/ครั้งกรีด, "
+            "พันธุ์ RRIM600 ให้ผลผลิต 40.3 กรัม/ต้น/ครั้งกรีด และ พันธุ์ PB235 ให้ผลผลิต 54.1 กรัม/ต้น/ครั้งกรีด การใช้ระบบ Et 5/y สำหรับพันธุ์ GT1 ให้ผลผลิต 19.9 กรัม/ต้น/ครั้งกรีด, "
+            "พันธุ์ RRIM600 ให้ผลผลิต 40.0 กรัม/ต้น/ครั้งกรีด และ พันธุ์ PB235 ให้ผลผลิต 39.7 กรัม/ต้น/ครั้งกรีด"
+        )
+
+        gt_tbl_block = extract_ground_truth_table({}, gt)
+        self.assertNotIn("91 | ห น้ า", gt_tbl_block)
+        self.assertNotIn("สรุปผลการทดลอง", gt_tbl_block)
+
+        _, gt_tbls = extract_tables_and_segments(gt)
+        _, pred_tbls = extract_tables_and_segments(pred)
+        self.assertEqual(len(gt_tbls), 1)
+        self.assertEqual(len(pred_tbls), 1)
+        self.assertEqual(len(pred_tbls[0].rows), 15)
+        self.assertEqual(canonicalize_table_grid(gt_tbls[0]).num_rows, 8)
+        self.assertEqual(canonicalize_table_grid(pred_tbls[0]).num_rows, 8)
+
+        pm, _, _, _ = evaluate_page("default__p091", "default", gt, pred, latency_ms=100.0, gt_table_raw=gt_tbl_block)
+        self.assertEqual(pm.pred_table_count, 1)
+        self.assertEqual(pm.table_order_mode, "row_major")
+        self.assertEqual(pm.char_edits, 42)
+        self.assertAlmostEqual(pm.cer * 100.0, 2.61, places=2)
+        self.assertAlmostEqual(pm.cer_nospace * 100.0, 2.20, places=2)
+        self.assertIsNotNone(pm.teds)
+        self.assertIsNotNone(pm.teds_canonical)
+        self.assertLess(float(pm.teds or 0.0), float(pm.teds_canonical or 0.0))
+        self.assertAlmostEqual(float(pm.teds_canonical_struct or 0.0), 1.0, places=5)
+        self.assertGreater(float(pm.teds_canonical or 0.0), 0.98)
+
+    def test_subrow_merge_positive_vs_negative_and_latex_raw_premerge(self) -> None:
+        from ocr_benchmark.table_parser import canonicalize_table_grid, extract_tables_and_segments
+
+        # 1. Positive M1: headless right-side numeric row followed by left-side label row
+        md_m1 = (
+            "| | | 2.59 | 5.39 | 9.62 |\n"
+            "| PR107 | ชุดเปรียบเทียบ | | | |"
+        )
+        _, t_m1 = extract_tables_and_segments(md_m1)
+        self.assertEqual(len(t_m1[0].rows), 2)  # Raw preserves pre-merge rows
+        can_m1 = canonicalize_table_grid(t_m1[0])
+        self.assertEqual(len(can_m1.rows), 1)
+        self.assertEqual([c.text for c in can_m1.rows[0]], ["PR107", "ชุดเปรียบเทียบ", "2.59", "5.39", "9.62"])
+
+        # 2. Negative M1: group header row (left label only) ABOVE data row (right numbers only) must stay 2 rows
+        md_group_header = (
+            "| PR107 | | | |\n"
+            "| | 2.59 | 5.39 | 9.62 |"
+        )
+        _, t_grp = extract_tables_and_segments(md_group_header)
+        can_grp = canonicalize_table_grid(t_grp[0])
+        self.assertEqual(len(can_grp.rows), 2)
+
+        # 3. Negative M1/M2: explicit blank divider row or \hline rule barrier prevents merging
+        md_divider = (
+            "| | | 2.59 | 5.39 |\n"
+            "| | | | |\n"
+            "| PR107 | ชุดเปรียบเทียบ | | |"
+        )
+        _, t_div = extract_tables_and_segments(md_divider)
+        can_div = canonicalize_table_grid(t_div[0])
+        self.assertEqual(len(can_div.rows), 2)
+
+        latex_rule_barrier = (
+            r"\begin{tabular}{|l|c|c|c|}" "\n"
+            r" & & 2.59 & 5.39 \\" "\n"
+            r"\hline" "\n"
+            r"PR107 & ชุดเปรียบเทียบ & & \\" "\n"
+            r"\end{tabular}"
+        )
+        _, t_lat_bar = extract_tables_and_segments(latex_rule_barrier)
+        self.assertEqual(len(t_lat_bar[0].rows), 2)
+        self.assertEqual(len(canonicalize_table_grid(t_lat_bar[0]).rows), 2)
+
+        # 4. LaTeX raw pre-merge accessibility vs canonical M2 merge
+        latex_wrapped = (
+            r"\begin{tabular}{|c|p{6cm}|c|}" "\n"
+            r"\hline" "\n"
+            r"1. & \textbf{กลไกการรองรับ} & 1 หลักสูตร \\" "\n"
+            r"   & ทักษะด้านดิจิทัล & \\" "\n"
+            r"\hline" "\n"
+            r"\end{tabular}"
+        )
+        _, t_wrap = extract_tables_and_segments(latex_wrapped)
+        self.assertEqual(len(t_wrap[0].rows), 2)  # Raw keeps pre-merge physical rows
+        can_wrap = canonicalize_table_grid(t_wrap[0])
+        self.assertEqual(len(can_wrap.rows), 1)
+        self.assertEqual(can_wrap.rows[0][1].text, "กลไกการรองรับทักษะด้านดิจิทัล")
+
+        # 5. Overflow guard: overflowing table stays unmerged and retains phantom cols
+        html_ov = (
+            "<table>"
+            "<tr><th>A</th><th></th><th>C</th></tr>"
+            "<tr><td></td><td></td><td>2.59</td><td>EXTRA</td></tr>"
+            "<tr><td>PR107</td><td></td><td></td></tr>"
+            "</table>"
+        )
+        _, t_ov = extract_tables_and_segments(html_ov)
+        self.assertTrue(t_ov[0].has_row_overflow)
+        can_ov = canonicalize_table_grid(t_ov[0])
+        self.assertEqual(len(can_ov.rows), 3)
+        self.assertEqual(len(can_ov.rows[0]), 4)
+
+    def test_cross_format_canonical_teds_html_latex_markdown_dummy_header(self) -> None:
+        from ocr_benchmark.table_parser import compute_canonical_teds_score, extract_tables_and_segments
+
+        md_dummy_hdr = (
+            "| | | | |\n"
+            "| --- | --- | --- | --- |\n"
+            "| PR107 | ชุดเปรียบเทียบ | 2.59 | 5.39 |\n"
+            "| | Et. 2.5 เปอร์เซ็นต์ Pa | 2.58 | 5.22 |"
+        )
+        html_rowspan = (
+            "<table>"
+            "<tr><td rowspan=\"2\">PR107</td><td>ชุดเปรียบเทียบ</td><td>2.59</td><td>5.39</td></tr>"
+            "<tr><td>Et. 2.5 เปอร์เซ็นต์ Pa</td><td>2.58</td><td>5.22</td></tr>"
+            "</table>"
+        )
+        latex_multirow = (
+            r"\begin{tabular}{|l|l|c|c|}" "\n"
+            r"\hline" "\n"
+            r"\multirow{2}{*}{PR107} & ชุดเปรียบเทียบ & 2.59 & 5.39 \\" "\n"
+            r" & Et. 2.5 เปอร์เซ็นต์ Pa & 2.58 & 5.22 \\" "\n"
+            r"\hline" "\n"
+            r"\end{tabular}"
+        )
+
+        _, tbl_md = extract_tables_and_segments(md_dummy_hdr)
+        _, tbl_html = extract_tables_and_segments(html_rowspan)
+        _, tbl_latex = extract_tables_and_segments(latex_multirow)
+
+        for pred_tbls in (tbl_html, tbl_latex):
+            t_can, ts_can = compute_canonical_teds_score(tbl_md, pred_tbls)
+            self.assertAlmostEqual(t_can, 1.0, places=5)
+            self.assertAlmostEqual(ts_can, 1.0, places=5)
+        t_hl, ts_hl = compute_canonical_teds_score(tbl_html, tbl_latex)
+        self.assertAlmostEqual(t_hl, 1.0, places=5)
+        self.assertAlmostEqual(ts_hl, 1.0, places=5)
+
+    def test_tesseract_na_unranked_vs_table_capable_zero_and_reevaluate_adapters(self) -> None:
+        from dataclasses import asdict
+        from llm_benchmark.monitor import diagnose_bottleneck, summarize_system_samples
+        from ocr_benchmark.postprocessors import is_model_table_capable
+        from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
+        from ocr_benchmark.runner import re_evaluate_run
+
+        gt_page = (
+            "| หัวข้อ | ค่า |\n| --- | --- |\n| ก | 10 |\n\nสรุปผลการทดลอง"
+        )
+        plain_pred = "หัวข้อ ค่า ก 10 สรุปผลการทดลอง"
+
+        tess_spec = OCRModelSpec(
+            name="tesseract5-tha",
+            display_name="Tesseract 5",
+            engine_type="tesseract",
+            engine_options={"postprocess_profile": "plain_ocr", "table_capable": False},
+        )
+        qwen_spec = OCRModelSpec(
+            name="openthai2.0-qwen3.8-27b",
+            display_name="OpenThai 2.0 Qwen3.8-27B (BF16)",
+            engine_type="vllm_vision",
+            engine_options={"postprocess_profile": "general_vlm", "table_capable": True},
+        )
+        self.assertFalse(is_model_table_capable(tess_spec))
+        self.assertTrue(is_model_table_capable(qwen_spec))
+
+        pm_tess, _, _, _ = evaluate_page(
+            "doc_1", "cfg", gt_page, plain_pred, 50.0, gt_table_raw=gt_page, table_capable=False
+        )
+        pm_qwen_fail, _, _, _ = evaluate_page(
+            "doc_1", "cfg", gt_page, plain_pred, 50.0, gt_table_raw=gt_page, table_capable=True
+        )
+        self.assertIsNone(pm_tess.teds)
+        self.assertIsNone(pm_tess.teds_canonical)
+        self.assertEqual(pm_qwen_fail.teds, 0.0)
+        self.assertEqual(pm_qwen_fail.teds_canonical, 0.0)
+
+        agg_tess = aggregate_model_metrics([pm_tess], total_inference_s=1.0, table_capable=False)
+        agg_qwen = aggregate_model_metrics([pm_qwen_fail], total_inference_s=1.0, table_capable=True)
+        self.assertIsNone(agg_tess.avg_teds)
+        self.assertIsNone(agg_tess.avg_teds_canonical)
+        self.assertEqual(agg_tess.gt_table_pages, 1)
+        self.assertEqual(agg_tess.pages_with_pred_tables, 0)
+        self.assertEqual(agg_qwen.avg_teds, 0.0)
+        self.assertEqual(agg_qwen.avg_teds_canonical, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            out_dir = tmp_path / "out"
+            run_dir = out_dir / "run_fair"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            sys_sum = summarize_system_samples([])
+            bneck = diagnose_bottleneck(sys_sum)
+
+            # Check report ranking & formatting
+            written = save_leaderboard_and_report(
+                run_dir=run_dir,
+                run_id="run_fair",
+                bench_config=OCRBenchmarkConfig(data_dir=str(data_dir), output_dir=str(out_dir)),
+                manifest={"dataset_id": "ds", "sample_size": 1, "total_human_verified_found": 1},
+                model_results=[
+                    build_model_result_payload(tess_spec, agg_tess, sys_sum, bneck, {}, run_dir, run_dir),
+                    build_model_result_payload(qwen_spec, agg_qwen, sys_sum, bneck, {}, run_dir, run_dir),
+                ],
+            )
+            rep_md = written["report_md"].read_text(encoding="utf-8")
+            self.assertIn("CER-NoSpace (%)", rep_md)
+            self.assertIn("TEDS-Norm (%)", rep_md)
+            self.assertIn("| - | `tesseract5-tha` | N/A (Plain OCR) | N/A | N/A | 1 | 0 / 0 |", rep_md)
+            self.assertIn("| 1 | `openthai2.0-qwen3.8-27b` | **0.00%** | 0.00% | **0.00%** |", rep_md)
+
+            # Check offline re_evaluate_run invokes GeneralVlmPostProcessor (<think> + fence stripping)
+            model_dir = run_dir / "models" / "openthai2_0-qwen3_8-27b"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            raw_vlm_pred = "<think>internal chain of thought</think>\n```markdown\n| หัวข้อ | ค่า |\n| --- | --- |\n| ก | 10 |\n\nสรุปผลการทดลอง\n```"
+            pm_bad, _, _, _ = evaluate_page("doc_1", "cfg", gt_page, raw_vlm_pred, 50.0, gt_table_raw=gt_page, table_capable=True)
+            rec = {
+                "sample_index": 0,
+                "doc_id": "doc_1",
+                "config_name": "cfg",
+                "image_path": str(tmp_path / "missing.png"),
+                "ground_truth": gt_page,
+                "ground_truth_table": "",
+                "prediction": raw_vlm_pred,
+                "pred_boxes": [],
+                "metrics": asdict(pm_bad),
+            }
+            (model_dir / "predictions.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+            (run_dir / "sample_manifest_100.json").write_text(
+                json.dumps(
+                    {
+                        "dataset_id": "ds",
+                        "total_human_verified_found": 1,
+                        "sample_size": 1,
+                        "samples": [{"sample_index": 0, "doc_id": "doc_1", "ground_truth": gt_page}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            res = re_evaluate_run(
+                bench_config=OCRBenchmarkConfig(data_dir=str(data_dir), output_dir=str(out_dir), save_diff_images=False),
+                run_id="run_fair",
+                configured_models={"openthai2.0-qwen3.8-27b": qwen_spec},
+                save_diffs=False,
+            )
+            q_res = next(r for r in res["results"] if r["model"]["name"] == "openthai2.0-qwen3.8-27b")["metrics"]
+            self.assertAlmostEqual(q_res["micro_cer"], 0.0, places=5)
+            self.assertAlmostEqual(q_res["micro_cer_nospace"], 0.0, places=5)
+            self.assertAlmostEqual(q_res["avg_teds_canonical"], 1.0, places=5)
+            saved_rec = json.loads((model_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(saved_rec["prediction_raw"], raw_vlm_pred)
+            self.assertNotIn("<think>", saved_rec["prediction"])
+            self.assertNotIn("```", saved_rec["prediction"])
+
+
 if __name__ == "__main__":
     unittest.main()

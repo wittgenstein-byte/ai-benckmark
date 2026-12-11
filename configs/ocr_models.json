@@ -27,7 +27,9 @@
       "engine_options": {
         "lang": "tha+eng",
         "oem": 1,
-        "psm": 3
+        "psm": 3,
+        "postprocess_profile": "plain_ocr",
+        "table_capable": false
       },
       "purge_after_run": true
     },
@@ -39,7 +41,10 @@
       "revision": "main",
       "container_group": "ocr-pipelines",
       "concurrency": 4,
-      "engine_options": {},
+      "engine_options": {
+        "postprocess_profile": "structured_md",
+        "table_capable": true
+      },
       "purge_after_run": true
     },
     {
@@ -74,6 +79,10 @@
         "repetition_penalty": 1.1,
         "top_k": 1,
         "skip_special_tokens": false
+      },
+      "engine_options": {
+        "postprocess_profile": "nemotron_md",
+        "table_capable": true
       },
       "purge_after_run": true
     },
@@ -110,6 +119,10 @@
         "top_k": 1,
         "skip_special_tokens": false
       },
+      "engine_options": {
+        "postprocess_profile": "nemotron_md",
+        "table_capable": true
+      },
       "purge_after_run": true
     },
     {
@@ -144,6 +157,10 @@
         "repetition_penalty": 1.1,
         "top_k": 1,
         "skip_special_tokens": false
+      },
+      "engine_options": {
+        "postprocess_profile": "nemotron_md",
+        "table_capable": true
       },
       "purge_after_run": true
     },
@@ -180,6 +197,10 @@
       "temperature": 0.0,
       "max_tokens": 16384,
       "concurrency": 4,
+      "engine_options": {
+        "postprocess_profile": "typhoon_layout_json",
+        "table_capable": true
+      },
       "extra_body": {
         "repetition_penalty": 1.05,
         "chat_template_kwargs": {
@@ -215,7 +236,9 @@
         "{\"enable_thinking\": false}"
       ],
       "engine_options": {
-        "min_free_mem_gb_for_bf16": 76
+        "min_free_mem_gb_for_bf16": 76,
+        "postprocess_profile": "general_vlm",
+        "table_capable": true
       },
       "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, translate, explain, or omit dotted lines, numbers, or headers.",
       "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim. Format any tables as HTML <table>...</table> or Markdown tables preserving row and column structure.",
@@ -240,7 +263,9 @@
       "concurrency": 1,
       "engine_options": {
         "lang": ["th", "en"],
-        "use_gpu": true
+        "use_gpu": true,
+        "postprocess_profile": "structured_md",
+        "table_capable": true
       },
       "purge_after_run": true
     },
@@ -260,7 +285,9 @@
         "alt_devocr_det_model": "PP-OCRv6_tiny_det",
         "max_side": 1280,
         "use_gpu": false,
-        "cpu_threads": 8
+        "cpu_threads": 8,
+        "postprocess_profile": "paddle_html",
+        "table_capable": true
       },
       "purge_after_run": true
     },
@@ -294,7 +321,9 @@
         "{\"enable_thinking\": false}"
       ],
       "engine_options": {
-        "min_free_mem_gb_for_bf16": 60
+        "min_free_mem_gb_for_bf16": 60,
+        "postprocess_profile": "general_vlm",
+        "table_capable": true
       },
       "system_prompt": "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, explain, or omit any text.",
       "user_prompt": "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim. Format any tables as HTML <table>...</table> or Markdown tables preserving row and column structure.",

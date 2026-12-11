@@ -31,6 +31,7 @@ from ocr_benchmark.engines import _extract_typhoon_text_and_boxes, create_ocr_en
 from ocr_benchmark.hardware import HardwareInfo, detect_hardware_info
 from ocr_benchmark.lifecycle import DockerModelOrchestrator, pull_model_weights, purge_model_weights
 from ocr_benchmark.metrics import ModelAggregateMetrics, PageEvalMetrics, aggregate_model_metrics, evaluate_page, percentile_95
+from ocr_benchmark.postprocessors import is_model_table_capable, reprocess_saved_record
 from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
 from ocr_benchmark.visualizer import populate_worst_k_images, render_page_diff_artifacts, sanitize_slug
 
@@ -172,6 +173,7 @@ async def run_single_model(
                     success=pred.success,
                     error=pred.error,
                     gt_table_raw=sample.ground_truth_table,
+                    table_capable=is_model_table_capable(spec),
                 )
                 record = {
                     "sample_index": sample.sample_index,
@@ -243,6 +245,7 @@ async def run_single_model(
             model_disk_gb=pull_res.disk_gb,
             purged_freed_gb=0.0,
             weights_purged=False,
+            table_capable=is_model_table_capable(spec),
         )
 
         # 5. Render character-highlighted PNG, annotated document overlay & HTML diffs
@@ -390,6 +393,7 @@ async def run_single_model(
         speed_mode=speed_mode,
         effective_concurrency=eval_concurrency,
         throughput_stats=throughput_stats,
+        table_capable=is_model_table_capable(spec),
     )
 
     _emit("committing", completed_pages=len(ordered_records), total_pages=total_pages)
@@ -722,7 +726,9 @@ def _normalize_saved_typhoon_record(rec: dict[str, Any], model_name: str) -> Non
 
 
 def _aggregate_saved_predictions(
-    pages: list[PageEvalMetrics], previous: dict[str, Any],
+    pages: list[PageEvalMetrics],
+    previous: dict[str, Any],
+    table_capable: bool = True,
 ) -> ModelAggregateMetrics:
     """Recompute scores while preserving the original speed measurements."""
     throughput_fields = ("concurrency", "pages", "wall_s", "pages_per_sec",
@@ -739,6 +745,7 @@ def _aggregate_saved_predictions(
         speed_mode=previous.get("speed_mode", "configured"),
         effective_concurrency=previous.get("effective_concurrency", 1),
         throughput_stats={key: previous.get(f"throughput_{key}") for key in throughput_fields},
+        table_capable=table_capable,
     )
 
 
@@ -842,6 +849,11 @@ def re_evaluate_run(
 
         if old_payload and isinstance(old_payload.get("model"), dict):
             spec = OCRModelSpec.from_dict(old_payload["model"])
+            if configured_models and model_name in configured_models:
+                cfg_opts = configured_models[model_name].engine_options
+                for opt_k in ("postprocess_profile", "table_capable"):
+                    if opt_k in cfg_opts and opt_k not in spec.engine_options:
+                        spec.engine_options[opt_k] = cfg_opts[opt_k]
         elif configured_models and model_name in configured_models:
             spec = configured_models[model_name]
         else:
@@ -852,6 +864,7 @@ def re_evaluate_run(
         if target_names and target_names.isdisjoint({spec.name, spec.base_model_name}):
             continue
 
+        model_table_capable = is_model_table_capable(spec)
         total_pages = len(ordered_records)
         print(f"[Re-eval] Processing {spec.name} ({total_pages} pages)...", flush=True)
         if on_progress is not None:
@@ -869,7 +882,7 @@ def re_evaluate_run(
                     rec["gt_edited"] = True
                     rec["ground_truth"] = ov["ground_truth"]
                     rec["ground_truth_table"] = str(ov.get("ground_truth_table") or "")
-            _normalize_saved_typhoon_record(rec, spec.name)
+            reprocess_saved_record(rec, spec)
             gt_raw = str(rec.get("ground_truth", ""))
             pred_raw = str(rec.get("prediction", ""))
             gt_tbl = str(rec.get("ground_truth_table") or gt_table_by_doc.get(d_id, ""))
@@ -885,6 +898,7 @@ def re_evaluate_run(
                 success=old_pm.success,
                 error=old_pm.error,
                 gt_table_raw=gt_tbl,
+                table_capable=model_table_capable,
             )
             rec["gt_norm"] = gt_norm
             rec["pred_norm"] = pred_norm
@@ -897,7 +911,11 @@ def re_evaluate_run(
             if idx % 20 == 0 or idx == total_pages:
                 print(f"[Re-eval]   {spec.name}: evaluated {idx}/{total_pages} pages", flush=True)
 
-        agg = _aggregate_saved_predictions(re_eval_pages, (old_payload or {}).get("metrics", {}))
+        agg = _aggregate_saved_predictions(
+            re_eval_pages,
+            (old_payload or {}).get("metrics", {}),
+            table_capable=model_table_capable,
+        )
 
         safe_model = sanitize_slug(spec.name)
         all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"
@@ -1106,26 +1124,6 @@ def _update_gt_in_single_run_dir(
             target_rec["ground_truth"] = new_ground_truth
             target_rec["ground_truth_table"] = gt_tbl
 
-            _normalize_saved_typhoon_record(target_rec, model_dir.name)
-            old_pm = PageEvalMetrics.from_dict(target_rec.get("metrics", {}))
-            pm, gt_norm, pred_norm, opcodes = evaluate_page(
-                doc_id=doc_id,
-                config_name=str(target_rec.get("config_name", "")),
-                gt_raw=new_ground_truth,
-                pred_raw=str(target_rec.get("prediction", "")),
-                latency_ms=old_pm.latency_ms,
-                ttft_ms=old_pm.ttft_ms,
-                decode_tps=old_pm.decode_tps,
-                output_tokens=old_pm.output_tokens,
-                success=old_pm.success,
-                error=old_pm.error,
-                gt_table_raw=gt_tbl,
-            )
-            target_rec["gt_norm"] = gt_norm
-            target_rec["pred_norm"] = pred_norm
-            target_rec["table_order_mode"] = pm.table_order_mode
-            target_rec["metrics"] = asdict(pm)
-
             model_name = model_dir.name
             old_payload = existing_by_name.get(model_name)
             if old_payload is None:
@@ -1147,8 +1145,34 @@ def _update_gt_in_single_run_dir(
             else:
                 spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
 
+            model_table_capable = is_model_table_capable(spec)
+            reprocess_saved_record(target_rec, spec)
+            old_pm = PageEvalMetrics.from_dict(target_rec.get("metrics", {}))
+            pm, gt_norm, pred_norm, opcodes = evaluate_page(
+                doc_id=doc_id,
+                config_name=str(target_rec.get("config_name", "")),
+                gt_raw=new_ground_truth,
+                pred_raw=str(target_rec.get("prediction", "")),
+                latency_ms=old_pm.latency_ms,
+                ttft_ms=old_pm.ttft_ms,
+                decode_tps=old_pm.decode_tps,
+                output_tokens=old_pm.output_tokens,
+                success=old_pm.success,
+                error=old_pm.error,
+                gt_table_raw=gt_tbl,
+                table_capable=model_table_capable,
+            )
+            target_rec["gt_norm"] = gt_norm
+            target_rec["pred_norm"] = pred_norm
+            target_rec["table_order_mode"] = pm.table_order_mode
+            target_rec["metrics"] = asdict(pm)
+
             all_pages_pm = [PageEvalMetrics.from_dict(r.get("metrics", {})) for r in ordered_records]
-            agg = _aggregate_saved_predictions(all_pages_pm, (old_payload or {}).get("metrics", {}))
+            agg = _aggregate_saved_predictions(
+                all_pages_pm,
+                (old_payload or {}).get("metrics", {}),
+                table_capable=model_table_capable,
+            )
 
             safe_model = sanitize_slug(spec.name)
             all_pages_dir = run_dir / "diff_images" / safe_model / "all_pages"

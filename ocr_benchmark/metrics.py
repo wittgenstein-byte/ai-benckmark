@@ -13,6 +13,7 @@ from ocr_benchmark._editdist import levenshtein_distance, levenshtein_opcodes
 
 from ocr_benchmark.normalize import normalize_thai_ocr_text
 from ocr_benchmark.table_parser import (
+    compute_canonical_teds_score,
     compute_teds_score,
     extract_tables_and_segments,
     flatten_document_for_eval,
@@ -265,6 +266,13 @@ class PageEvalMetrics:
     pred_table_grid_strict_rate: float | None = None
     pred_table_row_consistency: float | None = None
     pred_table_overflow_count: int = 0
+    # Decoupled fairness extensions (CER-NoSpace, Canonical Cross-Format TEDS, Plain-OCR exclusion)
+    gt_chars_nospace: int = 0
+    char_edits_nospace: int = 0
+    cer_nospace: float = 0.0
+    teds_canonical: float | None = None
+    teds_canonical_struct: float | None = None
+    table_capable: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PageEvalMetrics":
@@ -273,6 +281,12 @@ class PageEvalMetrics:
         filtered = {k: v for k, v in data.items() if k in valid_keys}
         if "true_deletions" not in filtered and "deletions" in filtered:
             filtered["true_deletions"] = int(filtered["deletions"])
+        if "gt_chars_nospace" not in filtered and "gt_chars" in filtered:
+            filtered["gt_chars_nospace"] = int(filtered["gt_chars"])
+        if "char_edits_nospace" not in filtered and "char_edits" in filtered:
+            filtered["char_edits_nospace"] = int(filtered["char_edits"])
+        if "cer_nospace" not in filtered and "cer" in filtered:
+            filtered["cer_nospace"] = float(filtered["cer"])
         return cls(**filtered)
 
 
@@ -328,6 +342,13 @@ class ModelAggregateMetrics:
     table_grid_strict_pct: float | None = None
     table_row_consistency_pct: float | None = None
     table_overflow_count: int = 0
+    micro_cer_nospace: float = 0.0
+    macro_cer_nospace: float = 0.0
+    total_gt_chars_nospace: int = 0
+    total_char_edits_nospace: int = 0
+    avg_teds_canonical: float | None = None
+    avg_teds_canonical_struct: float | None = None
+    table_capable: bool = True
     # Speed benchmark protocol metadata (Single-Page Latency c=1 vs Separate System Throughput)
     speed_mode: str = "configured"
     effective_concurrency: int = 1
@@ -352,6 +373,7 @@ def evaluate_page(
     success: bool = True,
     error: str | None = None,
     gt_table_raw: str = "",
+    table_capable: bool = True,
 ) -> tuple[PageEvalMetrics, str, str, list[Opcode]]:
     """Evaluate a single page across Track 1 (Text) and Track 2 (Table TEDS) and return metrics + opcodes."""
     gt_norm = normalize_thai_ocr_text(gt_raw, strip_markup=True)
@@ -378,6 +400,11 @@ def evaluate_page(
     gt_nonspace = [c for c in gt_norm if not c.isspace()]
     pred_nonspace = [c for c in pred_norm if not c.isspace()]
     c_prec, c_rec, c_f1 = multiset_f1_scores(gt_nonspace, pred_nonspace)
+    gt_ns_str = "".join(gt_nonspace)
+    pred_ns_str = "".join(pred_nonspace)
+    edits_ns = levenshtein_distance(gt_ns_str, pred_ns_str)
+    gt_ns_len = len(gt_ns_str)
+    cer_ns = edits_ns / max(gt_ns_len, 1)
 
     gt_tokens = tokenize_thai_words(gt_norm)
     pred_tokens = tokenize_thai_words(pred_norm)
@@ -413,10 +440,12 @@ def evaluate_page(
         pred_table_overflow_count = 0
         pred_table_valid = None
 
-    if has_gt_table:
+    if has_gt_table and table_capable:
         teds_val, teds_struct_val = compute_teds_score(gt_tables, non_empty_pred_tables)
+        teds_can_val, teds_can_struct_val = compute_canonical_teds_score(gt_tables, non_empty_pred_tables)
     else:
         teds_val, teds_struct_val = None, None
+        teds_can_val, teds_can_struct_val = None, None
 
     metrics = PageEvalMetrics(
         doc_id=doc_id,
@@ -462,6 +491,12 @@ def evaluate_page(
         pred_table_grid_strict_rate=pred_table_grid_strict_rate,
         pred_table_row_consistency=pred_table_row_consistency,
         pred_table_overflow_count=pred_table_overflow_count,
+        gt_chars_nospace=gt_ns_len,
+        char_edits_nospace=edits_ns,
+        cer_nospace=cer_ns,
+        teds_canonical=teds_can_val,
+        teds_canonical_struct=teds_can_struct_val,
+        table_capable=bool(table_capable),
     )
     return metrics, gt_norm, pred_norm, opcodes
 
@@ -477,6 +512,7 @@ def aggregate_model_metrics(
     speed_mode: str = "configured",
     effective_concurrency: int = 1,
     throughput_stats: dict[str, Any] | None = None,
+    table_capable: bool = True,
 ) -> ModelAggregateMetrics:
     """Aggregate per-page Two-Track evaluations into leaderboard-ready accuracy and p95-only speed metrics."""
     n = len(pages)
@@ -523,12 +559,29 @@ def aggregate_model_metrics(
     else:
         micro_word_f1 = 0.0
 
+    # Corpus-level space-stripped CER
+    total_gt_ns = sum(p.gt_chars_nospace for p in pages)
+    total_edits_ns = sum(p.char_edits_nospace for p in pages)
+    micro_cer_ns = total_edits_ns / max(total_gt_ns, 1)
+    macro_cer_ns = (sum(p.cer_nospace for p in pages) / n) if n else 0.0
+
     # Track 2: TEDS over GT table pages and grid validity over predicted tables.
-    teds_pages = [p for p in pages if p.teds is not None]
-    gt_table_pages = len(teds_pages)
-    avg_teds = (sum(float(p.teds) for p in teds_pages) / gt_table_pages) if gt_table_pages else None
-    teds_s_vals = [float(p.teds_struct) for p in teds_pages if p.teds_struct is not None]
-    avg_teds_struct = (sum(teds_s_vals) / len(teds_s_vals)) if teds_s_vals else None
+    eff_table_capable = bool(table_capable) and (all(getattr(p, "table_capable", True) for p in pages) if pages else True)
+    gt_table_pages = sum(1 for p in pages if p.has_gt_table or p.teds is not None)
+    if eff_table_capable:
+        teds_pages = [p for p in pages if p.teds is not None]
+        avg_teds = (sum(float(p.teds) for p in teds_pages) / len(teds_pages)) if teds_pages else None
+        teds_s_vals = [float(p.teds_struct) for p in teds_pages if p.teds_struct is not None]
+        avg_teds_struct = (sum(teds_s_vals) / len(teds_s_vals)) if teds_s_vals else None
+        teds_c_vals = [float(p.teds_canonical) for p in pages if p.teds_canonical is not None]
+        avg_teds_canonical = (sum(teds_c_vals) / len(teds_c_vals)) if teds_c_vals else None
+        teds_cs_vals = [float(p.teds_canonical_struct) for p in pages if p.teds_canonical_struct is not None]
+        avg_teds_canonical_struct = (sum(teds_cs_vals) / len(teds_cs_vals)) if teds_cs_vals else None
+    else:
+        avg_teds = None
+        avg_teds_struct = None
+        avg_teds_canonical = None
+        avg_teds_canonical_struct = None
 
     pred_tbl_pages = [p for p in pages if p.pred_table_count > 0]
     pages_with_pred_tables = len(pred_tbl_pages)
@@ -620,6 +673,13 @@ def aggregate_model_metrics(
         table_grid_strict_pct=table_grid_strict_pct,
         table_row_consistency_pct=table_row_consistency_pct,
         table_overflow_count=table_overflow_count,
+        micro_cer_nospace=micro_cer_ns,
+        macro_cer_nospace=macro_cer_ns,
+        total_gt_chars_nospace=total_gt_ns,
+        total_char_edits_nospace=total_edits_ns,
+        avg_teds_canonical=avg_teds_canonical,
+        avg_teds_canonical_struct=avg_teds_canonical_struct,
+        table_capable=eff_table_capable,
         speed_mode=speed_mode,
         effective_concurrency=effective_concurrency,
         throughput_concurrency=(throughput_stats or {}).get("concurrency"),

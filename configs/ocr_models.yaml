@@ -26,6 +26,8 @@ models:
       lang: "tha+eng"
       oem: 1
       psm: 3
+      postprocess_profile: "plain_ocr"
+      table_capable: false
     purge_after_run: true
 
   - name: "akson-ocr-lite"
@@ -35,7 +37,9 @@ models:
     revision: "main"
     container_group: "ocr-pipelines"
     concurrency: 4
-    engine_options: {}
+    engine_options:
+      postprocess_profile: "structured_md"
+      table_capable: true
     purge_after_run: true
 
   - name: "openthai-ocr-md-2.0"
@@ -68,6 +72,9 @@ models:
       repetition_penalty: 1.1
       top_k: 1
       skip_special_tokens: false
+    engine_options:
+      postprocess_profile: "nemotron_md"
+      table_capable: true
     purge_after_run: true
 
   - name: "openthai-ocr-md-2.1"
@@ -100,6 +107,9 @@ models:
       repetition_penalty: 1.1
       top_k: 1
       skip_special_tokens: false
+    engine_options:
+      postprocess_profile: "nemotron_md"
+      table_capable: true
     purge_after_run: true
 
   - name: "openthai-ocr-md-2.2"
@@ -132,6 +142,9 @@ models:
       repetition_penalty: 1.1
       top_k: 1
       skip_special_tokens: false
+    engine_options:
+      postprocess_profile: "nemotron_md"
+      table_capable: true
     purge_after_run: true
 
   - name: "typhoon-ocr-2"
@@ -177,6 +190,9 @@ models:
     temperature: 0.0
     max_tokens: 16384
     concurrency: 4
+    engine_options:
+      postprocess_profile: "typhoon_layout_json"
+      table_capable: true
     extra_body:
       repetition_penalty: 1.05
       chat_template_kwargs:
@@ -209,6 +225,8 @@ models:
       - '{"enable_thinking": false}'
     engine_options:
       min_free_mem_gb_for_bf16: 76
+      postprocess_profile: "general_vlm"
+      table_capable: true
     system_prompt: "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, translate, explain, or omit dotted lines, numbers, or headers."
     user_prompt: "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim. Format any tables as HTML <table>...</table> or Markdown tables preserving row and column structure."
     temperature: 0.0
@@ -232,6 +250,8 @@ models:
         - "th"
         - "en"
       use_gpu: true
+      postprocess_profile: "structured_md"
+      table_capable: true
     purge_after_run: true
 
   - name: "paddleocr-ppocrv5-thai"
@@ -250,6 +270,8 @@ models:
       max_side: 1280
       use_gpu: false
       cpu_threads: 8
+      postprocess_profile: "paddle_html"
+      table_capable: true
     purge_after_run: true
 
   - name: "openthai2.0-qwen3.8-27b"
@@ -281,6 +303,8 @@ models:
       - '{"enable_thinking": false}'
     engine_options:
       min_free_mem_gb_for_bf16: 60
+      postprocess_profile: "general_vlm"
+      table_capable: true
     system_prompt: "You are a strict verbatim OCR engine for Thai government documents. Output ONLY the exact text visible in the image in natural reading order. Do not summarize, explain, or omit any text."
     user_prompt: "Transcribe every word, number, punctuation mark, and table cell in this document page verbatim. Format any tables as HTML <table>...</table> or Markdown tables preserving row and column structure."
     temperature: 0.0

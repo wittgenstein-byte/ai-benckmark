@@ -190,17 +190,15 @@ def extract_ground_truth(row: dict[str, Any]) -> str:
 
 
 def extract_ground_truth_table(row: dict[str, Any], gt_text: str = "") -> str:
-    """Extract structured table ground truth from dedicated columns or embedded markup."""
+    """Extract structured table ground truth from dedicated columns or embedded markup blocks."""
     for key in _GT_TABLE_FIELDS:
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val
     if gt_text:
-        from ocr_benchmark.table_parser import extract_tables_and_segments
+        from ocr_benchmark.table_parser import extract_raw_table_blocks
 
-        _, tables = extract_tables_and_segments(gt_text)
-        if tables:
-            return gt_text
+        return extract_raw_table_blocks(gt_text)
     return ""
 
 
