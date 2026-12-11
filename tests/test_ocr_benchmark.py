@@ -2648,6 +2648,30 @@ class TestModelDecoupledFairEvaluation(unittest.TestCase):
         self.assertAlmostEqual(float(pm.teds_canonical_struct or 0.0), 1.0, places=5)
         self.assertGreater(float(pm.teds_canonical or 0.0), 0.98)
 
+    def test_headerless_inner_pipe_table_without_outer_pipes(self) -> None:
+        from ocr_benchmark.table_parser import compute_canonical_teds_score, extract_tables_and_segments
+
+        inner_pipe_pred = (
+            "วัดแม่หล่วง (ร้าง) ๑-๑ | วัดร้าง | ภาคเหนือ | จังหวัดลำปาง | อำเภอแม่เมาะ | ตำบลนาสัก | โฉนด | ๑๙๐๑๕ | ๐ | ๑ | ๕๘๐ | ๑๐๔.๘๐\n"
+            "วัดแม่หล่วง (ร้าง) ๑-๒ | วัดร้าง | ภาคเหนือ | จังหวัดลำปาง | อำเภอแม่เมาะ | ตำบลนาสัก | โฉนด | ๑๙๐๑๖ | ๐ | ๑ | ๗๒.๐๐ | ๑๗๒.๐๐\n"
+            "91 | ห น้ า"
+        )
+        gt_md = (
+            "| | | | | | | | | | | |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| วัดแม่หล่วง (ร้าง) ๑-๑ | วัดร้าง | ภาคเหนือ | จังหวัดลำปาง | อำเภอแม่เมาะ | ตำบลนาสัก | โฉนด | ๑๙๐๑๕ | ๐ | ๑ | ๕๘๐ | ๑๐๔.๘๐ |\n"
+            "| วัดแม่หล่วง (ร้าง) ๑-๒ | วัดร้าง | ภาคเหนือ | จังหวัดลำปาง | อำเภอแม่เมาะ | ตำบลนาสัก | โฉนด | ๑๙๐๑๖ | ๐ | ๑ | ๗๒.๐๐ | ๑๗๒.๐๐ |"
+        )
+        _, pred_tbls = extract_tables_and_segments(inner_pipe_pred)
+        _, gt_tbls = extract_tables_and_segments(gt_md)
+        self.assertEqual(len(pred_tbls), 1)
+        self.assertEqual(pred_tbls[0].num_rows, 2)  # 91 | ห น้ า must not be absorbed
+        self.assertEqual(pred_tbls[0].num_cols, 12)
+        self.assertTrue(pred_tbls[0].grid_strict_valid)
+        t_can, t_struct = compute_canonical_teds_score(gt_tbls, pred_tbls)
+        self.assertAlmostEqual(t_can, 1.0, places=5)
+        self.assertAlmostEqual(t_struct, 1.0, places=5)
+
     def test_subrow_merge_positive_vs_negative_and_latex_raw_premerge(self) -> None:
         from ocr_benchmark.table_parser import canonicalize_table_grid, extract_tables_and_segments
 

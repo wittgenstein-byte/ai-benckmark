@@ -1025,6 +1025,15 @@ def _is_outer_pipe_line(line: str) -> bool:
     return bool(s.startswith("|") and s.endswith("|") and not s.endswith(r"\|") and len(_split_md_pipe_row(s)) >= 2)
 
 
+def _is_pipe_table_row_candidate(line: str, min_inner_cols: int = 3) -> bool:
+    s = line.strip()
+    if not s or _MD_SEP_LINE_RE.match(s):
+        return False
+    if _is_outer_pipe_line(s):
+        return True
+    return "|" in s and len(_split_md_pipe_row(s)) >= min_inner_cols
+
+
 def parse_markdown_table(raw_md: str, join_mode: str = "smart_thai") -> ParsedTable:
     """Parse a headered or headerless Markdown pipe table into a ParsedTable."""
     lines = [ln for ln in raw_md.splitlines() if ln.strip()]
@@ -1034,7 +1043,10 @@ def parse_markdown_table(raw_md: str, join_mode: str = "smart_thai") -> ParsedTa
         declared = sep_cols if sep_cols > 0 else None
         data_lines = [ln for idx, ln in enumerate(lines) if idx not in sep_indices]
     else:
-        if len(lines) < 2 or not all(_is_outer_pipe_line(ln) for ln in lines):
+        all_outer = all(_is_outer_pipe_line(ln) for ln in lines)
+        all_pipe_cand = all(_is_pipe_table_row_candidate(ln, min_inner_cols=2) for ln in lines)
+        max_cols = max((len(_split_md_pipe_row(ln)) for ln in lines), default=0)
+        if len(lines) < 2 or not (all_outer or (all_pipe_cand and max_cols >= 3)):
             return validate_table_grid([], source_format="markdown", parse_ok=False, base_notes=["invalid_md_table"])
         declared = None
         data_lines = lines
@@ -1113,11 +1125,11 @@ def _find_md_table_spans(text: str) -> list[tuple[int, int]]:
             end_off = offsets[j - 1] + len(lines[j - 1])
             spans.append((start_off, end_off))
             i = j
-        elif _is_outer_pipe_line(ln0) and not _MD_SEP_LINE_RE.match(ln0):
+        elif _is_pipe_table_row_candidate(ln0):
             j = i + 1
             while j < n and lines[j].strip():
                 cand = lines[j].strip()
-                if _is_outer_pipe_line(cand) or _MD_SEP_LINE_RE.match(cand):
+                if _is_pipe_table_row_candidate(cand) or _MD_SEP_LINE_RE.match(cand):
                     j += 1
                 else:
                     break
@@ -1125,9 +1137,10 @@ def _find_md_table_spans(text: str) -> list[tuple[int, int]]:
             if len(data_lines) >= 2 and any(any(c.strip() for c in _split_md_pipe_row(dl)) for dl in data_lines):
                 col_counts = [len(_split_md_pipe_row(dl)) for dl in data_lines]
                 modal_cols = Counter(col_counts).most_common(1)[0][0]
+                all_outer = all(_is_outer_pipe_line(dl) for dl in data_lines)
                 ok_shape = (
                     (modal_cols >= 3 and sum(1 for c in col_counts if abs(c - modal_cols) <= 1) >= 2)
-                    or (modal_cols == 2 and len(data_lines) >= 3 and len(set(col_counts)) == 1)
+                    or (all_outer and modal_cols == 2 and len(data_lines) >= 3 and len(set(col_counts)) == 1)
                 )
                 if ok_shape:
                     start_off = offsets[i]
