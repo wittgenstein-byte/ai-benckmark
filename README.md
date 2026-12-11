@@ -10,8 +10,10 @@ End-to-end toolkit for exploring [Synthea](https://github.com/synthetichealth/sy
 ├── synthea_eda.ipynb           # Interactive EDA Jupyter notebook
 ├── synthea_etl.py              # Longitudinal patient ETL -> .md, .json, patients_summary.jsonl
 ├── run_benchmark.py            # CLI entrypoint for decoupled vLLM concurrency benchmarks
-├── llm_benchmark/              # Modular benchmark engine (config, backends, workload, monitor, metrics, report)
-├── configs/                    # Decoupled vLLM model profiles (JSON / YAML)
+├── run_ocr_benchmark.py        # CLI & Web UI entrypoint for 10-model Thai OCR benchmark
+├── llm_benchmark/              # Modular LLM benchmark engine (config, backends, workload, monitor, metrics, report)
+├── ocr_benchmark/              # Two-Track OCR benchmark (postprocessors, table_parser, metrics, lifecycle, UI)
+├── configs/                    # Decoupled vLLM & OCR model profiles (JSON / YAML)
 ├── monitoring/                 # Docker Compose stack: Prometheus + Grafana + DCGM + Node Exporter
 ├── tests/                      # Unit & integration tests (ETL + Benchmark)
 ├── Dockerfile                  # Python 3.11 container for EDA/notebook
@@ -150,17 +152,20 @@ If accessing from a remote laptop over SSH:
 
 ### 8. Thai Government OCR Accuracy & Speed Benchmark (`run_ocr_benchmark.py`)
 
-Benchmark 9 Thai OCR & VLM models on [`narawit16/thai-govern-test-ocr`](https://huggingface.co/datasets/narawit16/thai-govern-test-ocr) using **100 stratified `human_verified` pages** (sampled from 771 `human_verified` pages across all configs, `seed=42`) on **NVIDIA DGX Spark (`aarch64` GB10)**:
+Benchmark **10 Thai OCR & VLM models** on [`narawit16/thai-govern-test-ocr`](https://huggingface.co/datasets/narawit16/thai-govern-test-ocr) using **100 stratified `human_verified` pages** (sampled from `human_verified` pages across all configs, `seed=42`) on **NVIDIA DGX Spark (`aarch64` GB10)**:
 
-- **Models**: `tesseract5-tha`, `akson-ocr-lite`, `openthai-ocr-md-2.0`, `openthai-ocr-md-2.1`, `typhoon-ocr-2`, `qwen36-35b-a3b-vlm`, `docling-easyocr`, `paddleocr-ppocrv5-thai`, `openthai2.0-qwen3.8-27b`
-- **Ephemeral Pull → Run → Commit → Purge**: Downloads each model's full checkpoint into `ocr_benchmark_data/ephemeral_cache/`, runs warmup + 100 pages with checkpoints every 20 pages, renders character-highlighted diff PNGs into `ocr_benchmark_outputs/<run_id>/diff_images/<model>/all_pages/` & `worst_10/`, commits summary reports, stops the vLLM container, and deletes weights before the next model.
-- **Metrics**: `CER`, `Char Accuracy (%)`, `Thai WER (PyThaiNLP newmm)`, `Completeness Ratio`, **per-page Latency `p95` (`latency_p95_ms`)**, `TTFT p95`, `Pages/Min`, `Pages/Day`, and GPU/Unified Memory/Power telemetry.
+- **Models (10)**: `tesseract5-tha`, `akson-ocr-lite`, `openthai-ocr-md-2.0`, `openthai-ocr-md-2.1`, `openthai-ocr-md-2.2`, `typhoon-ocr-2`, `qwen36-35b-a3b-vlm`, `docling-easyocr`, `paddleocr-ppocrv5-thai`, `openthai2.0-qwen3.8-27b`
+- **Decoupled Per-Model Post-Processing (`ocr_benchmark/postprocessors.py`)**: Isolates model-family output adapters (`plain_ocr`, `nemotron_md`, `typhoon_layout_json`, `general_vlm`, `structured_md`, `paddle_html`) from format-neutral evaluation, supporting both live inference and offline `--re-evaluate` via `prediction_raw`.
+- **Two-Track Fair Evaluation**:
+  - **Track 1 (Text & Speed)**: `CER (%)`, `CER-NoSpace (%)`, `Char Accuracy (%)`, `Word F1 (%)`, `Thai WER (PyThaiNLP newmm)`, `True Deletions` vs `Relocated Chars`, **Single-Page Latency `p95` (`c=1`)**, and optional **System Throughput (`--speed-mode both`)** (`Pages/sec`, `Pages/Min`, `Pages/Day`).
+  - **Track 2 (Table Structure)**: Raw `TEDS (%)`, `TEDS-Struct (%)`, Unified 2D Grid Validity (`Render%`, `Grid-strict%`, `RowCons (%)`, `Overflow`), plus cross-format **`TEDS-Norm (%)`** (`canonicalize_table_grid` across LaTeX/HTML/Markdown, including headerless pipe tables). Plain OCR models (`table_capable: false`, e.g. `tesseract5-tha`) are reported as `N/A (Plain OCR)` in structure ranking while still recording detected table counts.
+- **Ephemeral Pull → Run → Commit → Purge**: Downloads each model into `ocr_benchmark_data/ephemeral_cache/`, runs warmup + 100 pages with checkpoints every 20 pages, renders diff/overlay PNGs into `ocr_benchmark_outputs/<run_id>/diff_images/<model>/`, stops the vLLM container, and purges weights before the next model.
 
-#### Deploy to DGX Spark (`git push` → `git pull`)
+#### Deploy & Run on DGX Spark (`git push` → `git pull`)
 
 1. On your workstation:
    ```bash
-   git add . && git commit -m "Add 9-model Thai OCR benchmark suite" && git push origin main
+   git add . && git commit -m "Update OCR benchmark" && git push origin main
    ```
 2. On DGX Spark (`aarch64`):
    ```bash
@@ -169,13 +174,18 @@ Benchmark 9 Thai OCR & VLM models on [`narawit16/thai-govern-test-ocr`](https://
    ./scripts/ocr/setup_dgx_spark.sh
    ```
    *(The setup script enforces `.dockerignore`, generates strong random `VLLM_API_KEY` & `OCR_UI_TOKEN` secrets in `.env` with `chmod 600`, runs containers with non-root `UID:GID`, and binds Web UI & vLLM strictly to `127.0.0.1` / the internal `ocr-bench-net` bridge. Edit `.env` to set `HF_TOKEN=...` if pulling gated models, and copy your UI token via `grep ^OCR_UI_TOKEN .env`.)*
-3. From Windows, open the SSH tunnel to Web UI (`http://localhost:8080`):
-   ```powershell
-   .\scripts\ocr\connect_ocr_tunnel.ps1 -Target user@<dgx-spark-ip>
-   ```
-4. Or run all 9 models via CLI on the node (or dry-run locally with `--backend mock`):
+3. Run via the `ocr-benchmark-ui` container (or dry-run locally with `--backend mock`):
    ```bash
-   ./scripts/ocr/run_all_ephemeral.sh
+   # Run selected models with latency + throughput mode:
+   docker exec -it -e USER=ocr -e LOGNAME=ocr ocr-benchmark-ui \
+     python3 run_ocr_benchmark.py --config configs/ocr_models.yaml \
+     --run-id run_spark_100 --speed-mode both --all-models
+
+   # Re-evaluate saved predictions offline without re-running GPUs:
+   docker exec -it -e USER=ocr -e LOGNAME=ocr ocr-benchmark-ui \
+     python3 run_ocr_benchmark.py --config configs/ocr_models.yaml \
+     --run-id run_spark_100 --re-evaluate
+
    # Local dry-run without GPUs:
    python run_ocr_benchmark.py --config configs/ocr_models.json --all-models --backend mock --limit 10
    ```
