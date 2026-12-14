@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -81,6 +81,176 @@ class TestOCRConfig(unittest.TestCase):
         bench_cfg, models = load_ocr_config("configs/ocr_models.yaml")
         self.assertEqual(len(models), 10)
         self.assertEqual(bench_cfg.sample_size, 100)
+
+
+class TestQwenCompletionTelemetry(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _event(payload):
+        return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+    async def test_stream_diagnostics_survive_run_and_reevaluation(self) -> None:
+        import httpx
+        from ocr_benchmark.config import apply_instance_tag
+        from ocr_benchmark.engines import VLLMVisionEngine
+
+        _, models = load_ocr_config("configs/ocr_models.yaml")
+        spec = models["openthai2.0-qwen3.8-27b"]
+        spec, = apply_instance_tag({spec.name: spec}, "dgx").values()
+        raw_text = "  <think>internal</think>\nเนื้อหาที่อ่านได้  "
+        success_usage = {"prompt_tokens": 120, "completion_tokens": 16, "total_tokens": 136,
+                         "completion_tokens_details": {"reasoning_tokens": 2}}
+        limit_usage = {"prompt_tokens": 120, "completion_tokens": spec.max_tokens,
+                       "total_tokens": 120 + spec.max_tokens}
+
+        def stream(content, reason=None, usage=None):
+            body = self._event({"choices": [{"delta": {"content": content}}]})
+            if reason is not None:
+                body += self._event({"choices": [{"delta": {}, "finish_reason": reason}]})
+                body += self._event({"choices": [], "usage": usage}) + "data: [DONE]\n\n"
+            return httpx.Response(200, text=body)
+
+        responses = iter([
+            stream(raw_text, "stop", success_usage),
+            stream("ต้นเอกสาร"),
+            stream("ข้อความวนซ้ำ " * 3, "length", limit_usage),
+            stream(raw_text, "stop", success_usage),
+            stream("ต้นเอกสาร"),
+            stream("ข้อความวนซ้ำ " * 3, "length", limit_usage),
+        ])
+        engine = VLLMVisionEngine()
+        await engine.close()
+        engine._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(responses)))
+        self.addAsyncCleanup(engine.close)
+
+        predict_page = engine.predict_page
+
+        async def predict_with_fixed_latency(*args, **kwargs):
+            result = await predict_page(*args, **kwargs)
+            latency = {"stream_interrupted": 900.0, "max_tokens": 2000.0}.get(result.completion_issue, 42.0)
+            return replace(result, latency_ms=latency)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = OCRBenchmarkConfig(
+                sample_size=3, warmup_pages=0, checkpoint_every_n=1, save_diff_images=False,
+                data_dir=str(root / "data"), output_dir=str(root / "out"),
+            )
+            with (
+                patch("ocr_benchmark.runner.create_ocr_engine", return_value=engine),
+                patch.object(engine, "predict_page", side_effect=predict_with_fixed_latency),
+            ):
+                result = await run_ocr_suite(
+                    cfg, [spec], run_id="telemetry", backend_override="mock", use_docker=False,
+                    speed_mode="both", throughput_pages=3,
+                )
+            self.assertEqual(result["failed_models"], {})
+            run_dir = Path(result["run_dir"])
+            predictions, = run_dir.glob("models/*/predictions.jsonl")
+            records = [json.loads(line) for line in predictions.read_text().splitlines()]
+            complete, interrupted, capped = records
+            self.assertEqual(complete["prediction_raw"], raw_text)
+            self.assertNotIn("<think>", complete["prediction"])
+            self.assertEqual(complete["finish_reason"], "stop")
+            self.assertEqual(complete["token_usage"], success_usage)
+            self.assertIsNone(interrupted["finish_reason"])
+            self.assertIsNone(interrupted["token_usage"])
+            self.assertEqual(interrupted["prediction_raw"], "ต้นเอกสาร")
+            self.assertEqual(interrupted["metrics"]["completion_issue"], "stream_interrupted")
+            self.assertEqual(capped["finish_reason"], "length")
+            self.assertEqual(capped["token_usage"], limit_usage)
+            self.assertEqual(capped["metrics"]["completion_issue"], "max_tokens")
+
+            metrics = result["results"][0]["metrics"]
+            self.assertEqual(metrics["latency_p95_ms"], complete["metrics"]["latency_ms"])
+            self.assertEqual(metrics["latency_sample_pages"], 1)
+            self.assertEqual(metrics["stream_interrupted_pages"], 1)
+            self.assertEqual(metrics["max_tokens_pages"], 1)
+            self.assertEqual(metrics["throughput_latency_p95_ms"], 42.0)
+            rescored = re_evaluate_run(cfg, run_id="telemetry", save_diffs=False)
+            self.assertEqual(rescored["results"][0]["metrics"]["latency_p95_ms"], metrics["latency_p95_ms"])
+            saved = [json.loads(line) for line in predictions.read_text().splitlines()]
+            for before, after in zip(records, saved):
+                self.assertEqual(after["token_usage"], before["token_usage"])
+                self.assertEqual(after["prediction_raw"], before["prediction_raw"])
+                self.assertEqual(after["metrics"]["completion_issue"], before["metrics"]["completion_issue"])
+
+    async def test_transport_error_preserves_partial_raw_output(self) -> None:
+        import httpx
+        from ocr_benchmark.engines import VLLMVisionEngine
+
+        raw_frame = self._event({"choices": [{"delta": {"content": "ตอนต้น"}}]}).encode()
+
+        class BrokenStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield raw_frame
+                raise httpx.ReadError("simulated socket failure")
+
+        _, models = load_ocr_config("configs/ocr_models.yaml")
+        spec = models["openthai2.0-qwen3.8-27b"]
+        engine = VLLMVisionEngine()
+        await engine.close()
+        engine._client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=BrokenStream())
+        ))
+        self.addAsyncCleanup(engine.close)
+        with patch("ocr_benchmark.engines._image_to_data_url", return_value="data:image/png;base64,"):
+            result = await engine.predict_page(Path("mock.png"), spec, timeout_s=1)
+        self.assertFalse(result.success)
+        self.assertEqual(result.raw_text, "ตอนต้น")
+        self.assertEqual(result.completion_issue, "stream_interrupted")
+        self.assertIn("ReadError", result.error)
+
+    async def test_non_streaming_response_records_token_limit(self) -> None:
+        from io import BytesIO
+        from ocr_benchmark.engines import VLLMVisionEngine
+
+        _, models = load_ocr_config("configs/ocr_models.yaml")
+        spec = models["openthai2.0-qwen3.8-27b"]
+        usage = {"prompt_tokens": 123, "completion_tokens": spec.max_tokens,
+                 "total_tokens": 123 + spec.max_tokens}
+        reply = {"choices": [{"message": {"content": "ผลบางส่วน"}, "finish_reason": "length"}], "usage": usage}
+        engine = VLLMVisionEngine()
+        await engine.close()
+        engine._client = None
+        with (
+            patch("ocr_benchmark.engines._image_to_data_url", return_value="data:image/png;base64,"),
+            patch("ocr_benchmark.engines.urllib.request.urlopen", return_value=BytesIO(json.dumps(reply).encode())),
+        ):
+            result = await engine.predict_page(Path("mock.png"), spec, timeout_s=1)
+        self.assertEqual(result.finish_reason, "length")
+        self.assertEqual(result.raw_text, "ผลบางส่วน")
+        self.assertEqual(result.token_usage, usage)
+        self.assertEqual(result.completion_issue, "max_tokens")
+
+    def test_latency_is_unavailable_when_all_pages_are_excluded(self) -> None:
+        pages = [
+            evaluate_page("cut", "forms", "target", "fragment", 900, success=False,
+                          completion_issue="stream_interrupted")[0],
+            evaluate_page("limit", "forms", "target", "extra", 2000, completion_issue="max_tokens")[0],
+        ]
+        for group in (pages, pages[:1], pages[1:]):
+            agg = aggregate_model_metrics(group, total_inference_s=3.0)
+            self.assertIsNone(agg.latency_p95_ms)
+            self.assertIsNone(agg.latency_p95_s)
+            self.assertEqual(agg.latency_sample_pages, 0)
+            self.assertEqual(agg.evaluated_pages, len(group))
+
+        from llm_benchmark.monitor import diagnose_bottleneck, summarize_system_samples
+        from ocr_benchmark.report import build_model_result_payload, save_leaderboard_and_report
+
+        _, models = load_ocr_config("configs/ocr_models.yaml")
+        spec = models["openthai2.0-qwen3.8-27b"]
+        sys_summary = summarize_system_samples([])
+        agg = aggregate_model_metrics(pages, total_inference_s=3.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            result = build_model_result_payload(
+                spec, agg, sys_summary, diagnose_bottleneck(sys_summary), {}, run_dir, run_dir,
+            )
+            written = save_leaderboard_and_report(run_dir, "excluded", OCRBenchmarkConfig(), {}, [result])
+            report = written["report_md"].read_text(encoding="utf-8")
+            self.assertIn("Latency p95 N/A", report)
+            self.assertIn("Excluded: 1 interrupted streams, 1 token-limit responses", report)
 
 
 class TestThaiNormalizationAndMetrics(unittest.TestCase):

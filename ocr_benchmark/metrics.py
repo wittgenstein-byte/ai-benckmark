@@ -273,6 +273,7 @@ class PageEvalMetrics:
     teds_canonical: float | None = None
     teds_canonical_struct: float | None = None
     table_capable: bool = True
+    completion_issue: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PageEvalMetrics":
@@ -310,8 +311,8 @@ class ModelAggregateMetrics:
     avg_completeness_ratio: float
     recall_warning_pages: int
     # Speed metrics: per-page latency reports ONLY p95 as requested
-    latency_p95_ms: float
-    latency_p95_s: float
+    latency_p95_ms: float | None
+    latency_p95_s: float | None
     ttft_p95_ms: float | None
     avg_decode_tps: float | None
     total_inference_s: float
@@ -359,6 +360,9 @@ class ModelAggregateMetrics:
     throughput_pages_per_min: float | None = None
     throughput_pages_per_day: float | None = None
     throughput_latency_p95_ms: float | None = None
+    latency_sample_pages: int = 0
+    stream_interrupted_pages: int = 0
+    max_tokens_pages: int = 0
 
 
 def evaluate_page(
@@ -374,6 +378,7 @@ def evaluate_page(
     error: str | None = None,
     gt_table_raw: str = "",
     table_capable: bool = True,
+    completion_issue: str | None = None,
 ) -> tuple[PageEvalMetrics, str, str, list[Opcode]]:
     """Evaluate a single page across Track 1 (Text) and Track 2 (Table TEDS) and return metrics + opcodes."""
     gt_norm = normalize_thai_ocr_text(gt_raw, strip_markup=True)
@@ -497,6 +502,7 @@ def evaluate_page(
         teds_canonical=teds_can_val,
         teds_canonical_struct=teds_can_struct_val,
         table_capable=bool(table_capable),
+        completion_issue=completion_issue,
     )
     return metrics, gt_norm, pred_norm, opcodes
 
@@ -610,14 +616,19 @@ def aggregate_model_metrics(
         table_row_consistency_pct = None
         table_parse_validity_pct = None
 
-    latencies_ms = [p.latency_ms for p in succeeded] if succeeded else [p.latency_ms for p in pages]
-    latency_p95_ms = percentile_95(latencies_ms)
-    latency_p95_s = latency_p95_ms / 1000.0
+    stream_interrupted_pages = sum(p.completion_issue == "stream_interrupted" for p in pages)
+    max_tokens_pages = sum(p.completion_issue == "max_tokens" for p in pages)
+    timed_pages = [p for p in succeeded if p.completion_issue is None]
+    latency_pages = timed_pages
+    if not succeeded and not (stream_interrupted_pages or max_tokens_pages):
+        latency_pages = pages  # Preserve the existing all-failed fallback for unclassified errors.
+    latency_p95_ms = percentile_95([p.latency_ms for p in latency_pages]) if latency_pages else None
+    latency_p95_s = latency_p95_ms / 1000.0 if latency_p95_ms is not None else None
 
-    ttfts = [p.ttft_ms for p in succeeded if p.ttft_ms is not None]
+    ttfts = [p.ttft_ms for p in timed_pages if p.ttft_ms is not None]
     ttft_p95_ms = percentile_95(ttfts) if ttfts else None
 
-    tps_vals = [p.decode_tps for p in succeeded if p.decode_tps is not None and p.decode_tps > 0]
+    tps_vals = [p.decode_tps for p in timed_pages if p.decode_tps is not None and p.decode_tps > 0]
     avg_decode_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else None
 
     wall_s = max(total_inference_s, 1e-6)
@@ -689,6 +700,9 @@ def aggregate_model_metrics(
         throughput_pages_per_min=(throughput_stats or {}).get("pages_per_min"),
         throughput_pages_per_day=(throughput_stats or {}).get("pages_per_day"),
         throughput_latency_p95_ms=(throughput_stats or {}).get("latency_p95_ms"),
+        latency_sample_pages=len(latency_pages),
+        stream_interrupted_pages=stream_interrupted_pages,
+        max_tokens_pages=max_tokens_pages,
     )
 
 

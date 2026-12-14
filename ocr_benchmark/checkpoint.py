@@ -111,7 +111,7 @@ class CheckpointManager:
             "interim_micro_cer": round(agg.micro_cer, 6),
             "interim_char_acc_pct": round(agg.char_accuracy_pct, 2),
             "interim_word_f1": round(agg.micro_word_f1, 6),
-            "interim_latency_p95_ms": round(agg.latency_p95_ms, 2),
+            "interim_latency_p95_ms": round(agg.latency_p95_ms, 2) if agg.latency_p95_ms is not None else None,
             "timestamp_utc": _utc_now(),
         }
         existing.append(cp)
@@ -161,7 +161,7 @@ def record_model_commit(
         "micro_word_f1": round(agg.micro_word_f1, 6),
         "micro_thai_wer": round(agg.micro_thai_wer, 6),
         "avg_teds": round(agg.avg_teds, 6) if agg.avg_teds is not None else None,
-        "latency_p95_ms": round(agg.latency_p95_ms, 2),
+        "latency_p95_ms": round(agg.latency_p95_ms, 2) if agg.latency_p95_ms is not None else None,
         "pages_per_day": round(agg.pages_per_day, 1),
         "model_disk_gb": round(agg.model_disk_gb, 3),
         "purged_freed_gb": round(agg.purged_freed_gb, 3),
@@ -190,9 +190,10 @@ def record_model_commit(
         existing_files = [f for f in summary_files if Path(f).exists()]
         if existing_files:
             subprocess.run(["git", "add", "-f", *existing_files], cwd=cwd, capture_output=True, check=False)
+            latency_label = f"{agg.latency_p95_ms:.0f}ms" if agg.latency_p95_ms is not None else "N/A"
             msg = (
                 f"bench(ocr): {spec.name} Acc={agg.char_accuracy_pct:.1f}% "
-                f"CER={agg.micro_cer * 100:.2f}% p95={agg.latency_p95_ms:.0f}ms [{run_id}]"
+                f"CER={agg.micro_cer * 100:.2f}% p95={latency_label} [{run_id}]"
             )
             commit_proc = subprocess.run(
                 ["git", "commit", "-m", msg],

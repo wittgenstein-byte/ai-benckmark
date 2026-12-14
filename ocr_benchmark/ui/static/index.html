@@ -409,7 +409,7 @@ async function refreshStatus() {
   grid.innerHTML = '';
   for (const m of (st.models || [])) {
     const pct = m.total_pages ? Math.min(100, Math.round((m.completed_pages / m.total_pages) * 100)) : 0;
-    const met = m.metrics ? `Acc: ${m.metrics.char_accuracy_pct.toFixed(1)}% | p95: ${m.metrics.latency_p95_ms.toFixed(0)} ms | Freed: ${m.metrics.purged_freed_gb.toFixed(2)} GB` : (m.hf_repo_id || m.container_group);
+    const met = m.metrics ? `Acc: ${m.metrics.char_accuracy_pct.toFixed(1)}% | p95: ${m.metrics.latency_p95_ms != null ? m.metrics.latency_p95_ms.toFixed(0) + ' ms' : 'N/A'} | Freed: ${m.metrics.purged_freed_gb.toFixed(2)} GB` : (m.hf_repo_id || m.container_group);
     const card = document.createElement('div');
     card.className = 'card';
     card.innerHTML = `
@@ -498,7 +498,7 @@ async function loadLeaderboard() {
       <td class="num">${m.total_substitutions}</td>
       <td class="num">${tedsTxt}</td>
       <td class="num">${renderTxt}${gridDetails}</td>
-      <td class="num"><strong>${m.latency_p95_ms.toFixed(1)}</strong></td>
+      <td class="num"><strong>${m.latency_p95_ms?.toFixed(1) ?? 'N/A'}</strong></td>
       <td class="num">${m.ttft_p95_ms != null ? m.ttft_p95_ms.toFixed(1) : '-'}</td>
       <td class="num"><strong>${ppsVal}</strong></td>
       <td class="num">${ppmVal}</td>
@@ -511,6 +511,7 @@ async function loadLeaderboard() {
 }
 
 function drawScatter(models) {
+  models = models.filter(item => item.metrics.latency_p95_ms != null);
   const svg = document.getElementById('scatterSvg');
   if (!models.length) { svg.innerHTML = '<text x="20" y="130" fill="#94a3b8">ยังไม่มีผลลัพธ์</text>'; return; }
   const maxP95 = Math.max(...models.map(x => x.metrics.latency_p95_ms), 100);
@@ -541,7 +542,7 @@ async function loadCommits() {
       <td class="num">${c.succeeded_pages}/${c.evaluated_pages}</td>
       <td class="num">${c.char_accuracy_pct.toFixed(2)}%</td>
       <td class="num">${(c.micro_cer * 100).toFixed(2)}%</td>
-      <td class="num">${c.latency_p95_ms.toFixed(1)}</td>
+      <td class="num">${c.latency_p95_ms?.toFixed(1) ?? 'N/A'}</td>
       <td><code>${c.git_head_sha}</code>${c.git_commit_sha ? ' -> <code>'+c.git_commit_sha+'</code>' : ''}</td>
       <td>${c.timestamp_utc}</td>
     `;
@@ -552,7 +553,7 @@ async function loadCommits() {
   for (const [mName, cps] of Object.entries(data.checkpoints || {})) {
     const div = document.createElement('div');
     div.style.marginBottom = '10px';
-    const badges = cps.map(cp => `<span class="pill">${cp.checkpoint_id}: ${cp.completed_pages}/${cp.total_pages} (Acc ${cp.interim_char_acc_pct}%, p95 ${cp.interim_latency_p95_ms}ms)</span>`).join(' ');
+    const badges = cps.map(cp => `<span class="pill">${cp.checkpoint_id}: ${cp.completed_pages}/${cp.total_pages} (Acc ${cp.interim_char_acc_pct}%, p95 ${cp.interim_latency_p95_ms != null ? cp.interim_latency_p95_ms + 'ms' : 'N/A'})</span>`).join(' ');
     div.innerHTML = `<strong>${mName}</strong>: ${badges || '<span style="color:var(--muted)">none</span>'}`;
     cpBox.appendChild(div);
   }

@@ -49,6 +49,10 @@ class OCRPagePrediction:
     output_tokens: int = 0
     error: str | None = None
     boxes: list[dict[str, Any]] = field(default_factory=list)
+    raw_text: str | None = None
+    finish_reason: str | None = None
+    token_usage: dict[str, Any] | None = None
+    completion_issue: str | None = None
 
 
 def sort_ocr_boxes_reading_order(
@@ -236,6 +240,26 @@ class VLLMVisionEngine(OCREngineAdapter):
         res = apply_model_postprocessor(text, None, spec)
         return res.text, res.boxes
 
+    @staticmethod
+    def _completion_diagnostics(
+        spec: OCRModelSpec,
+        raw_text: str,
+        finish_reason: str | None,
+        usage: dict[str, Any] | None,
+        stream_interrupted: bool = False,
+    ) -> dict[str, Any]:
+        if (spec.base_model_name or spec.name) != "openthai2.0-qwen3.8-27b":
+            return {}
+        issue = "max_tokens" if finish_reason == "length" else None
+        if stream_interrupted and issue is None:
+            issue = "stream_interrupted"
+        return {
+            "raw_text": raw_text,
+            "finish_reason": finish_reason,
+            "token_usage": usage,
+            "completion_issue": issue,
+        }
+
     async def predict_page(
         self,
         image_path: Path,
@@ -266,7 +290,8 @@ class VLLMVisionEngine(OCREngineAdapter):
             try:
                 data = await asyncio.to_thread(_sync_urllib)
                 elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-                content = data["choices"][0]["message"]["content"] or ""
+                choice = data["choices"][0]
+                content = choice["message"]["content"] or ""
                 clean_txt, boxes = self._post_process(content, spec)
                 usage = data.get("usage") or {}
                 out_tok = int(usage.get("completion_tokens") or max(1, len(clean_txt) // 4))
@@ -279,6 +304,7 @@ class VLLMVisionEngine(OCREngineAdapter):
                     prompt_tokens=int(usage.get("prompt_tokens") or 0),
                     output_tokens=out_tok,
                     boxes=boxes,
+                    **self._completion_diagnostics(spec, content, choice.get("finish_reason"), usage or None),
                 )
             except Exception as exc:
                 return OCRPagePrediction(
@@ -293,6 +319,11 @@ class VLLMVisionEngine(OCREngineAdapter):
         parts: list[str] = []
         prompt_tokens = 0
         output_tokens = 0
+        finish_reason: str | None = None
+        token_usage: dict[str, Any] | None = None
+        stream_started = False
+        stream_done = False
+        stream_error = False
 
         try:
             async with self._client.stream("POST", url, headers=headers, json=payload, timeout=timeout_s) as resp:
@@ -305,25 +336,33 @@ class VLLMVisionEngine(OCREngineAdapter):
                         error=f"HTTP {resp.status_code}: {body.decode('utf-8', errors='replace')[:300]}",
                     )
 
+                stream_started = True
                 async for line in resp.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
                     raw = line[5:].strip()
                     if raw == "[DONE]":
+                        stream_done = True
                         break
                     try:
                         chunk = json.loads(raw)
                     except json.JSONDecodeError:
+                        stream_error = True
                         continue
+                    stream_error |= bool(chunk.get("error"))
                     usage = chunk.get("usage")
                     if isinstance(usage, dict):
+                        token_usage = {**(token_usage or {}), **usage}
                         if usage.get("prompt_tokens") is not None:
                             prompt_tokens = int(usage["prompt_tokens"])
                         if usage.get("completion_tokens") is not None:
                             output_tokens = int(usage["completion_tokens"])
                     choices = chunk.get("choices") or []
                     if choices:
-                        delta = choices[0].get("delta") or {}
+                        choice = choices[0]
+                        if choice.get("finish_reason") is not None:
+                            finish_reason = choice["finish_reason"]
+                        delta = choice.get("delta") or {}
                         token_txt = delta.get("content") or ""
                         if token_txt:
                             if first_token_t is None:
@@ -333,7 +372,8 @@ class VLLMVisionEngine(OCREngineAdapter):
             end_t = time.perf_counter()
             total_s = max(end_t - start_t, 1e-6)
             ttft_s = (first_token_t - start_t) if first_token_t is not None else total_s
-            text, boxes = self._post_process("".join(parts), spec)
+            raw_text = "".join(parts)
+            text, boxes = self._post_process(raw_text, spec)
             if output_tokens <= 0 and text:
                 output_tokens = max(1, len(text) // 4)
             decode_s = max(total_s - ttft_s, 1e-3)
@@ -347,6 +387,10 @@ class VLLMVisionEngine(OCREngineAdapter):
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,
                 boxes=boxes,
+                **self._completion_diagnostics(
+                    spec, raw_text, finish_reason, token_usage,
+                    stream_interrupted=stream_error or not stream_done or finish_reason is None,
+                ),
             )
         except Exception as exc:
             return OCRPagePrediction(
@@ -354,6 +398,10 @@ class VLLMVisionEngine(OCREngineAdapter):
                 text="",
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
                 error=f"{type(exc).__name__}: {exc}",
+                **self._completion_diagnostics(
+                    spec, "".join(parts), finish_reason, token_usage,
+                    stream_interrupted=stream_started and not stream_done,
+                ),
             )
 
     async def close(self) -> None:

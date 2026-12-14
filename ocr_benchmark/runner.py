@@ -174,6 +174,7 @@ async def run_single_model(
                     error=pred.error,
                     gt_table_raw=sample.ground_truth_table,
                     table_capable=is_model_table_capable(spec),
+                    completion_issue=pred.completion_issue,
                 )
                 record = {
                     "sample_index": sample.sample_index,
@@ -193,6 +194,12 @@ async def run_single_model(
                     "annotated_image_path": "",
                     "completed_at_utc": datetime.now(timezone.utc).isoformat(),
                 }
+                if pred.raw_text is not None:
+                    record.update(
+                        prediction_raw=pred.raw_text,
+                        finish_reason=pred.finish_reason,
+                        token_usage=pred.token_usage,
+                    )
                 async with write_lock:
                     cp_mgr.append_page_record(record)
                     records_by_doc[sample.doc_id] = record
@@ -318,7 +325,8 @@ async def run_single_model(
                     async with tp_lock:
                         if pred.success:
                             tp_ok_count += 1
-                            tp_latencies.append(pred.latency_ms)
+                            if pred.completion_issue is None:
+                                tp_latencies.append(pred.latency_ms)
 
             tp_start_t = time.perf_counter()
             await asyncio.gather(*[asyncio.create_task(_tp_one(s)) for s in tp_samples])
@@ -335,6 +343,7 @@ async def run_single_model(
             }
         elif speed_mode == "throughput":
             succ_cnt = sum(1 for pm in page_metrics_list if pm.success)
+            tp_latencies = [pm.latency_ms for pm in page_metrics_list if pm.success and pm.completion_issue is None]
             wall_s = max(total_inference_s, 1e-6)
             pps = succ_cnt / wall_s
             throughput_stats = {
@@ -344,9 +353,7 @@ async def run_single_model(
                 "pages_per_sec": round(pps, 4),
                 "pages_per_min": round(pps * 60.0, 2),
                 "pages_per_day": round(pps * 86400.0, 1),
-                "latency_p95_ms": round(percentile_95([pm.latency_ms for pm in page_metrics_list if pm.success]), 2)
-                if succ_cnt
-                else None,
+                "latency_p95_ms": round(percentile_95(tp_latencies), 2) if tp_latencies else None,
             }
 
         cp_mgr.telemetry_path.write_text(
@@ -882,7 +889,8 @@ def re_evaluate_run(
                     rec["gt_edited"] = True
                     rec["ground_truth"] = ov["ground_truth"]
                     rec["ground_truth_table"] = str(ov.get("ground_truth_table") or "")
-            reprocess_saved_record(rec, spec)
+            if old_pm.success:
+                reprocess_saved_record(rec, spec)
             gt_raw = str(rec.get("ground_truth", ""))
             pred_raw = str(rec.get("prediction", ""))
             gt_tbl = str(rec.get("ground_truth_table") or gt_table_by_doc.get(d_id, ""))
@@ -897,6 +905,7 @@ def re_evaluate_run(
                 output_tokens=old_pm.output_tokens,
                 success=old_pm.success,
                 error=old_pm.error,
+                completion_issue=old_pm.completion_issue,
                 gt_table_raw=gt_tbl,
                 table_capable=model_table_capable,
             )
@@ -1146,8 +1155,9 @@ def _update_gt_in_single_run_dir(
                 spec = OCRModelSpec(name=model_name, display_name=model_name, engine_type="unknown")
 
             model_table_capable = is_model_table_capable(spec)
-            reprocess_saved_record(target_rec, spec)
             old_pm = PageEvalMetrics.from_dict(target_rec.get("metrics", {}))
+            if old_pm.success:
+                reprocess_saved_record(target_rec, spec)
             pm, gt_norm, pred_norm, opcodes = evaluate_page(
                 doc_id=doc_id,
                 config_name=str(target_rec.get("config_name", "")),
@@ -1159,6 +1169,7 @@ def _update_gt_in_single_run_dir(
                 output_tokens=old_pm.output_tokens,
                 success=old_pm.success,
                 error=old_pm.error,
+                completion_issue=old_pm.completion_issue,
                 gt_table_raw=gt_tbl,
                 table_capable=model_table_capable,
             )

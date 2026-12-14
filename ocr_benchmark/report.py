@@ -51,7 +51,10 @@ def save_leaderboard_and_report(
     run_dir.mkdir(parents=True, exist_ok=True)
     sorted_results = sorted(
         model_results,
-        key=lambda r: (float(r["metrics"]["micro_cer"]), float(r["metrics"]["latency_p95_ms"])),
+        key=lambda r: (
+            float(r["metrics"]["micro_cer"]),
+            r["metrics"]["latency_p95_ms"] if r["metrics"]["latency_p95_ms"] is not None else float("inf"),
+        ),
     )
 
     records_by_model: dict[str, list[dict[str, Any]]] = {}
@@ -161,6 +164,8 @@ def save_leaderboard_and_report(
     for rank, item in enumerate(sorted_results, 1):
         m = item["metrics"]
         sys_sum = item["system"]
+        latency_ms = m["latency_p95_ms"]
+        latency_str = f"**{latency_ms:.1f}**" if latency_ms is not None else "N/A"
         ttft_str = f"{m['ttft_p95_ms']:.1f}" if m.get("ttft_p95_ms") is not None else "-"
         if sys_sum.get("gpu_detected"):
             vram_peak_mb = float(sys_sum.get("vram_peak_used_mb", 0.0) or 0.0)
@@ -199,7 +204,7 @@ def save_leaderboard_and_report(
             f"| {rank} | `{item['model']['name']}` | {hw_label} | {mode_str} | **{m['micro_cer'] * 100:.2f}%** | "
             f"{cer_ns_pct:.2f}% | **{m['char_accuracy_pct']:.2f}%** | **{word_f1_pct:.2f}%** | {m['micro_thai_wer'] * 100:.2f}% | "
             f"{true_del:,} | {reloc_ch:,} | {m['total_substitutions']:,} | "
-            f"**{m['latency_p95_ms']:.1f}** | {ttft_str} | {pps_str} | {ppm_val:.1f} | "
+            f"{latency_str} | {ttft_str} | {pps_str} | {ppm_val:.1f} | "
             f"{ppd_val:,.0f} | {mem_str} | {purge_str} |"
         )
 
@@ -332,6 +337,18 @@ def save_leaderboard_and_report(
             else (f"Parse `{p_pct:.1f}%`" if p_pct is not None else "-")
         )
         _, hw_label = _extract_hw_label(item)
+        latency_ms = m["latency_p95_ms"]
+        latency_desc = (
+            f"**`{latency_ms:.1f} ms`** (`{m['latency_p95_s']:.2f} s`)" if latency_ms is not None else "N/A"
+        )
+        stream_count = m.get("stream_interrupted_pages", 0)
+        token_limit_count = m.get("max_tokens_pages", 0)
+        exclusion_note = ""
+        if stream_count or token_limit_count:
+            exclusion_note = (
+                f" | p95 sample: {m['latency_sample_pages']} pages"
+                f" | Excluded: {stream_count} interrupted streams, {token_limit_count} token-limit responses"
+            )
         tp_pps = m.get("throughput_pages_per_sec")
         if tp_pps is not None:
             tp_note = (
@@ -354,7 +371,7 @@ def save_leaderboard_and_report(
                 f"Completeness `{m['avg_completeness_ratio'] * 100:.1f}%` (หน้าข้อความหายผิดปกติ: `{m['recall_warning_pages']}` หน้า)"
             ),
             f"- **แกนที่ 2 (โครงสร้างตาราง)**: TEDS `{teds_desc}`{teds_norm_desc} | พบตาราง `{m.get('pages_with_pred_tables', 0)}` หน้า (`{m.get('total_pred_tables', m.get('pages_with_pred_tables', 0))}` ตาราง) | {grid_desc}",
-            f"- **ความเร็วและปริมาณงาน**: Single-Page Latency p95 **`{m['latency_p95_ms']:.1f} ms`** (`{m['latency_p95_s']:.2f} s`){tp_note} | `{m['chars_per_sec']:.1f} chars/s`",
+            f"- **ความเร็วและปริมาณงาน**: Single-Page Latency p95 {latency_desc}{exclusion_note}{tp_note} | `{m['chars_per_sec']:.1f} chars/s`",
             f"- **วงจรโหลด/คืนพื้นที่**: Pull `{m['pull_time_s']:.1f} s` | Load/Ready `{m['load_ready_time_s']:.1f} s` | Disk `{m['model_disk_gb']:.2f} GB` | Purged `{m['purged_freed_gb']:.2f} GB` (`{m['weights_purged']}`)",
             f"- **ทรัพยากรเครื่อง**: CPU avg `{sys_sum.get('cpu_avg_pct', 0.0):.1f}%` | RAM peak `{sys_sum.get('ram_peak_used_gb', 0.0):.1f} GB` | Bottleneck: `{b['primary_bottleneck']}`",
             f"- **โฟลเดอร์รูปไฮไลต์**: `{item['diff_images_dir']}` (10 หน้าที่ผิดเยอะสุด: `{item['worst_10_dir']}`)",
